@@ -1,0 +1,68 @@
+export type Track = {
+  id: string
+  file_name: string
+  relative_path: string
+  title: string
+  artist: string | null
+  album: string | null
+  duration_ms: number | null
+  meta_loaded: boolean
+  unplayable: boolean
+}
+
+type Metadata = Pick<Track, 'id' | 'title' | 'artist' | 'album' | 'duration_ms'>
+
+export type ScanEvent = { scan_id: number } & (
+  | { type: 'started'; directory: string; tracks: Track[] }
+  | { type: 'metadata_batch'; patches: Metadata[] }
+  | { type: 'finished' }
+)
+
+export const modes = ['sequential', 'list_loop', 'single_loop', 'shuffle'] as const
+export type Mode = typeof modes[number]
+export const themes = ['system', 'light', 'dark'] as const
+export type Theme = typeof themes[number]
+
+export type Position = {
+  playback_id: number
+  seq: number
+  position_ms: number
+  duration_ms: number | null
+}
+
+export type Playback = Position & {
+  track_id: string | null
+  playing: boolean
+  mode: Mode
+  volume: number
+  muted: boolean
+  can_prev: boolean
+  can_next: boolean
+}
+
+export type InitialState = {
+  last_directory: string | null
+  theme: Theme
+  directory: string | null
+  tracks: Track[]
+  playback: Playback
+}
+
+export type PlayerError = { message: string; track_id: string | null }
+export type Send = (command: string, args?: Record<string, unknown>) => void
+
+export const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
+export const desktopOnly = '请在桌面应用 MusicPlay 中使用本地播放功能。'
+
+export function formatError(error: unknown, fallback = '操作失败，请重试。'): string {
+  const message = error instanceof Error ? error.message : error
+  return typeof message === 'string' && /\p{Script=Han}/u.test(message) ? message : fallback
+}
+
+export function formatTime(ms: number | null) {
+  if (ms == null) return '--:--'
+  const total = Math.floor(ms / 1000)
+  const minutes = Math.floor(total / 60)
+  const pad = (v: number) => String(v).padStart(2, '0')
+  return (minutes >= 60 ? Math.floor(minutes / 60) + ':' + pad(minutes % 60) : pad(minutes)) + ':' + pad(total % 60)
+}

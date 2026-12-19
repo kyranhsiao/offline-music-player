@@ -1,0 +1,76 @@
+# MusicPlay
+
+一款简单、轻量的跨平台本地桌面音乐播放器，基于 **Tauri v2 + Rust + React** 构建。读取指定本地目录并将其渲染为歌单，所有音频解码与播放队列均由 Rust 后端统一处理，保证 macOS、Windows 与 Linux 下一致的格式兼容性与切歌行为。
+
+## 功能特性
+
+- **目录即歌单**：原生目录选择器、记住上次打开目录、手动刷新，默认递归扫描子目录（跳过隐藏文件与常见包目录）并按相对路径自然排序。
+- **渐进式元数据加载**：先快速展示可点击的文件列表，再由后台并发线程池使用 `lofty` 异步补齐歌曲名、歌手、专辑与时长；缺失标签优雅降级（标题取文件名、歌手/专辑显示 `—`、未知时长显示 `--:--`）。
+- **跨平台纯 Rust 音频引擎**：基于 `rodio` + `symphonia` + `symphonia-opus`，原生支持 **MP3、M4A（AAC-LC / ALAC）、FLAC、WAV、Ogg Vorbis、Ogg Opus**，无需外部解码器或 WebView 编解码适配。
+- **完整基础播放控制**：单击播放、当前曲目高亮、暂停/继续、上一首/下一首、进度条拖动、独立音量与静音控制、系统浅/深色主题自适应与大歌单虚拟滚动。
+- **四种播放模式**：
+  - **顺序播放**：按列表顺序播放，末曲结束停止。
+  - **列表循环**：首尾相接循环播放。
+  - **单曲循环**：自然播完重复当前曲，手动切歌仍按列表前后切换。
+  - **随机播放**：保持列表显示顺序不变，每轮独立洗牌且跨轮避免首尾连续重复；保留播放历史，支持跨轮回退并沿原路径前进。
+- **快捷键**：`Space` 播放/暂停，`⌘←` / `⌘→`（Windows/Linux 为 `Ctrl+←` / `Ctrl+→`）切换上一首/下一首。
+
+## 环境要求
+
+- Node.js（推荐 20+）与 npm
+- Rust 工具链（支持 Rust 2024 edition）
+- 平台构建依赖：
+  - **macOS**：Xcode Command Line Tools
+  - **Windows**：MSVC Build Tools 与 WebView2（参见 [Tauri Prerequisites](https://v2.tauri.app/start/prerequisites/)）
+  - **Linux**：Tauri 前置依赖及 ALSA 开发包（如 Debian/Ubuntu 下的 `libasound2-dev`）
+- 运行音频格式集成测试（`cargo test`）需要本机已安装 `ffmpeg`
+
+## 快速开始
+
+```bash
+# 安装前端依赖
+npm install
+
+# 启动开发模式桌面应用
+npm run tauri -- dev
+```
+
+## 构建与测试
+
+```bash
+# 前端类型检查与构建
+npm run build
+
+# Rust 格式、Lint 与测试（含队列、扫描及 7 种音频格式集成测试）
+cd src-tauri
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+
+# 打包当前平台桌面应用
+cd ..
+npm run tauri -- build
+```
+
+## 项目结构
+
+```text
+├── src/                      # React + TypeScript 轻量界面
+│   ├── main.tsx              # 应用入口、IPC 订阅、渐进扫描合并与快捷键
+│   ├── TrackTable.tsx        # 虚拟滚动歌单表格
+│   ├── PlayerBar.tsx         # 独立订阅进度 tick 的底部播放栏
+│   ├── Icon.tsx              # 内联极简 SVG 图标
+│   ├── types.ts              # 前后端 DTO 类型与时间格式化
+│   └── style.css             # 浅/深色自适应桌面样式
+└── src-tauri/                # Tauri v2 + Rust 后端
+    ├── capabilities/         # 最小化窗口权限配置
+    └── src/
+        ├── lib.rs            # Tauri 命令注册与原生目录选择
+        ├── audio.rs          # 单线程权威播放控制器、设备复用与自动续播
+        ├── decoder.rs        # Symphonia + Opus 自定义音源与定位预处理
+        ├── queue.rs          # 四态播放队列、跨轮随机历史与坏曲跳过逻辑
+        ├── scanner.rs        # 递归扫描、自然排序与 Lofty 并发元数据解析
+        ├── config.rs         # 上次目录 JSON 持久化
+        ├── models.rs         # 共享数据结构与事件协议
+        └── media_tests.rs    # 7 样本格式标签、解码、定位与重播集成测试
+```

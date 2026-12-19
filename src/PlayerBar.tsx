@@ -1,0 +1,185 @@
+import { memo, useEffect, useRef, useState, type CSSProperties } from 'react'
+import { createPortal } from 'react-dom'
+import { invoke } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
+import { ImmersiveView } from './ImmersiveView'
+import { Icon } from './Icon'
+import {
+  desktopOnly, formatError, formatTime, isTauri, modes,
+  type Playback, type Position, type Send, type Track,
+} from './types'
+
+const labels = { sequential: '顺序播放', list_loop: '列表循环', single_loop: '单曲循环', shuffle: '随机播放' }
+
+// Keep the closing frame intact while subsequent ticks update only the dock.
+const ImmersiveDialog = memo(ImmersiveView, (prev, next) => !prev.open && !next.open)
+
+function fill(value: number, max: number) {
+  return { '--fill': (max ? Math.min(100, value * 100 / max) : 0) + '%' } as CSSProperties
+}
+
+// Captured pointers can move without native range updates in WebKit.
+function positionAt(input: HTMLInputElement, clientX: number): number {
+  const { left, width } = input.getBoundingClientRect()
+  const size = parseFloat(getComputedStyle(input).getPropertyValue('--thumb-size'))
+  const thumb = Number.isFinite(size) ? size : 13
+  const fraction = (clientX - left - thumb / 2) / Math.max(1, width - thumb)
+  return Math.round(Math.max(0, Math.min(1, fraction)) * Number(input.max))
+}
+
+type Props = {
+  state: Playback
+  onPlayback: (snapshot: Playback) => void
+  track?: Track
+  artwork: string | null
+  send: Send
+  report: (message: string) => void
+  disabled: boolean
+  immersive: boolean
+  onOpenImmersive: () => void
+  onCloseImmersive: () => void
+}
+
+export function PlayerBar({
+  state, onPlayback, track, artwork, send, report, disabled, immersive, onOpenImmersive, onCloseImmersive,
+}: Props) {
+  const trigger = useRef<HTMLButtonElement>(null)
+  const [tick, setTick] = useState<Position>(state)
+  const [preview, setPreview] = useState<number | null>(null)
+  const [volume, setVolume] = useState<number | null>(null)
+  const dragging = useRef(false)
+  const dragTarget = useRef<number | null>(null)
+  const seekRequest = useRef(0)
+  const position = tick.playback_id === state.playback_id && tick.seq > state.seq ? tick : state
+  const duration = position.duration_ms
+  const elapsed = preview ?? position.position_ms
+
+  useEffect(() => {
+    if (!isTauri) return
+    const off = listen<Position>('playback:position', ({ payload }) => {
+      setTick(prev => payload.seq > prev.seq ? payload : prev)
+    }).catch(() => {})
+    return () => { void off.then(unlisten => unlisten?.()).catch(() => {}) }
+  }, [])
+
+  useEffect(() => {
+    dragging.current = false
+    dragTarget.current = null
+    setPreview(null)
+  }, [state.playback_id])
+
+  async function seek(ms: number) {
+    if (!isTauri) return report(desktopOnly)
+    const request = ++seekRequest.current
+    setPreview(ms)
+    try {
+      const result = await invoke<Playback>('seek_track', { positionMs: ms, playbackId: state.playback_id })
+      onPlayback(result)
+    } catch (e) {
+      report(formatError(e, '无法调整播放进度，请重试。'))
+    } finally {
+      if (request === seekRequest.current && !dragging.current) setPreview(null)
+    }
+  }
+
+  function cancelSeek() {
+    if (!dragging.current) return
+    dragging.current = false
+    dragTarget.current = null
+    setPreview(null)
+  }
+
+  const mode = state.mode
+  const changeMode = () => send('set_play_mode', { mode: modes[(modes.indexOf(mode) + 1) % modes.length] })
+  const level = volume ?? state.volume
+  const details = track && ([track.artist, track.album].filter(Boolean).join(' · ') || track.file_name)
+  const controls = <>
+    <button className="glass-control" title="上一首" aria-label="上一首" disabled={!state.can_prev} onClick={() => send('prev_track')}><Icon name="prev"/></button>
+    <button title={state.playing ? '暂停' : '播放'} aria-label={state.playing ? '暂停' : '播放'}
+      className="play" disabled={disabled} onClick={() => send('toggle_play')}>
+      <Icon name={state.playing ? 'pause' : 'play'} size={20}/>
+    </button>
+    <button className="glass-control" title="下一首" aria-label="下一首" disabled={!state.can_next} onClick={() => send('next_track')}><Icon name="next"/></button>
+  </>
+  const timeline = <div className="timeline">
+    <span>{formatTime(elapsed)}</span>
+    <input type="range" aria-label="播放进度" min="0" max={duration || 1} step="1"
+      aria-valuetext={`${formatTime(elapsed)} / ${formatTime(duration)}`}
+      disabled={!track || !duration} value={elapsed} style={fill(elapsed, duration ?? 0)}
+      onPointerDown={e => {
+        if (!e.isPrimary || e.button !== 0) return
+        const input = e.currentTarget
+        dragging.current = true
+        const ms = positionAt(input, e.clientX)
+        dragTarget.current = ms
+        setPreview(ms)
+        try {
+          input.setPointerCapture(e.pointerId)
+          // WebKit otherwise blurs a keyboard-focused slider during pointerdown.
+          e.preventDefault()
+          input.focus({ preventScroll: true })
+        } catch {}
+      }}
+      onPointerMove={e => {
+        if (!dragging.current || !e.isPrimary) return
+        const ms = positionAt(e.currentTarget, e.clientX)
+        if (ms === dragTarget.current) return
+        dragTarget.current = ms
+        setPreview(ms)
+      }}
+      onChange={e => {
+        if (!dragging.current) void seek(e.currentTarget.valueAsNumber)
+      }}
+      onPointerUp={e => {
+        if (!dragging.current || !e.isPrimary) return
+        dragging.current = false
+        const ms = positionAt(e.currentTarget, e.clientX)
+        dragTarget.current = null
+        void seek(ms)
+      }}
+      onPointerCancel={cancelSeek} onLostPointerCapture={cancelSeek} onBlur={cancelSeek}/>
+    <span>{formatTime(duration)}</span>
+  </div>
+
+  return <>
+    <footer className="glass-surface">
+      <section className="now">
+        {track ? <button type="button" ref={trigger} className="art art-trigger"
+          aria-label="进入沉浸模式" title="进入沉浸模式" aria-expanded={immersive} onClick={onOpenImmersive}>
+          <span className="cover-media">
+            {artwork ? <img key={track.id} src={artwork} alt="" draggable={false}/> : <Icon name="wave" size={24}/>}
+          </span>
+        </button> : <span className="art"><Icon name="music" size={24}/></span>}
+        <div>
+          <strong title={track?.title}>{track?.title ?? '未在播放'}</strong>
+          {track && <small title={details}>{details}</small>}
+        </div>
+      </section>
+      <section className="transport">
+        <div className="controls">
+          <button title={labels[mode]} aria-label={labels[mode]} className={'mode ' + mode} onClick={changeMode}><Icon name={mode}/></button>
+          {controls}
+        </div>
+        {timeline}
+      </section>
+      <section className="volume">
+        <button title={state.muted ? '取消静音' : '静音'} aria-label={state.muted ? '取消静音' : '静音'}
+          onClick={() => send('set_muted', { muted: !state.muted })}>
+          <Icon name={state.muted || !level ? 'mute' : 'volume'}/>
+        </button>
+        <input type="range" aria-label="音量" min="0" max="1" step="0.01" value={level} style={fill(level, 1)}
+          aria-valuetext={state.muted ? '已静音' : `${Math.round(level * 100)}%`}
+          onChange={e => {
+            const value = e.currentTarget.valueAsNumber
+            if (e.currentTarget.matches(':active')) setVolume(value)
+            send('set_volume', { volume: value })
+          }}
+          onPointerUp={() => setVolume(null)} onPointerCancel={() => setVolume(null)}
+          onLostPointerCapture={() => setVolume(null)} onBlur={() => setVolume(null)}/>
+      </section>
+    </footer>
+    {createPortal(<ImmersiveDialog open={immersive} onClose={onCloseImmersive} trigger={trigger}
+      track={track} details={details} artwork={artwork} playing={state.playing}
+      timeline={timeline} controls={controls}/>, document.body)}
+  </>
+}
