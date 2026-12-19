@@ -11,6 +11,10 @@
   --accent: #1a7d5e;
   --accent-hover: #1d8464;
   --accent-text: #166f53;
+  --lyric-sung-1: #0f5c44;
+  --lyric-sung-2: #166f53;
+  --lyric-sung-3: #239671;
+  --lyric-unsung: rgb(19 28 25 / .62);
   --accent-shadow: rgb(18 110 82 / .22);
   --accent-shade: rgb(0 0 0 / .04);
   --selection: rgb(26 125 94 / .18);
@@ -102,6 +106,10 @@
   --accent: #1c8162;
   --accent-hover: #1d8565;
   --accent-text: #5ec9a4;
+  --lyric-sung-1: #35a882;
+  --lyric-sung-2: #5ec9a4;
+  --lyric-sung-3: #9df0d2;
+  --lyric-unsung: rgb(242 248 245 / .60);
   --accent-shadow: rgb(0 0 0 / .36);
   --selection: rgb(94 201 164 / .24);
   --warn: #ff7b66;
@@ -148,6 +156,10 @@
     --accent: #1c8162;
     --accent-hover: #1d8565;
     --accent-text: #5ec9a4;
+    --lyric-sung-1: #35a882;
+    --lyric-sung-2: #5ec9a4;
+    --lyric-sung-3: #9df0d2;
+    --lyric-unsung: rgb(242 248 245 / .60);
     --accent-shadow: rgb(0 0 0 / .36);
     --selection: rgb(94 201 164 / .24);
     --warn: #ff7b66;
@@ -276,7 +288,7 @@ button {
   transition: transform .18s var(--ease), background-color .18s, color .18s, box-shadow .18s;
 }
 button:where(:not(.art-trigger, .hero-art)):enabled:hover { background-color: var(--hover) }
-button:where(:not(.art-trigger, .hero-art)):enabled:active { transform: scale(.94) }
+button:where(:not(.art-trigger, .hero-art, .lyric-line)):enabled:active { transform: scale(.94) }
 button:disabled, input:disabled { cursor: default; opacity: .45 }
 header {
   top: 12px;
@@ -669,6 +681,8 @@ aside span { max-height: 25vh; overflow: auto; -webkit-user-select: text; user-s
   pointer-events: none;
 }
 .immersive-content {
+  --slot-size: clamp(200px, min(50vh, 100vh - 236px, 38vw), 380px);
+  --expanded-width: clamp(340px, 56vw, 540px);
   position: relative;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -685,6 +699,7 @@ aside span { max-height: 25vh; overflow: auto; -webkit-user-select: text; user-s
 .immersive[data-state="open"] .immersive-content { transform: none }
 body:has(aside[data-immersive="true"]) .immersive-content {
   --hero-size: min(57vh, 100vh - 272px, 78vw, 460px);
+  --slot-size: min(46vh, 100vh - 278px, 36vw, 350px);
   padding-block: 86px 16px;
   gap: 16px;
 }
@@ -695,6 +710,7 @@ body:has(aside[data-immersive="true"]) .immersive-content {
   --frame-scale: .98;
   --art-shadow-rest: 0 22px 48px -16px var(--art-shadow), 0 4px 14px -4px var(--shadow);
   --art-hover-shadow: 0 26px 54px -16px var(--art-shadow), 0 6px 18px -4px var(--shadow);
+  flex: none;
   width: var(--hero-size);
   height: var(--hero-size);
   transition: transform 360ms ease-in-out;
@@ -736,6 +752,119 @@ body:has(aside[data-immersive="true"]) .immersive-content {
 .immersive-controls svg { width: 21px; height: 21px }
 .immersive-controls .play svg { width: 25px; height: 25px }
 
+.immersive[data-lyrics="true"][data-returning-solo="false"] :is(.hero-art, .immersive-player) {
+  --hero-size: var(--slot-size);
+}
+.immersive[data-resizable="true"] .hero-art {
+  transition: transform 360ms ease-in-out, width 340ms ease-in-out, height 340ms ease-in-out;
+}
+.immersive[data-resizable="true"] .immersive-player { transition: width 340ms ease-in-out }
+.immersive[data-stage="expanded"] .immersive-player {
+  width: var(--expanded-width);
+  max-width: 100%;
+  transition: width 420ms ease-in-out;
+}
+.immersive-stage {
+  display: grid;
+  container-type: inline-size;
+  grid-template-columns: minmax(0, 1fr) var(--slot-size);
+  grid-template-rows: minmax(0, 1fr);
+  align-items: center;
+  gap: clamp(24px, 4.5vw, 58px);
+  width: min(960px, 100%);
+  height: 100%;
+  min-height: 0;
+}
+.hero-slot {
+  grid-area: 1 / 2;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  --cover-shift: calc((var(--slot-size) - 100cqi) / 2);
+  transform: translateX(var(--cover-shift));
+}
+.immersive[data-lyrics="true"] .hero-slot { transition: transform 340ms ease-in-out }
+.immersive[data-stage="expanded"] .hero-slot { --cover-shift: 0px; transition-duration: 420ms }
+.immersive[data-stage="expanded"] .lyrics-panel {
+  opacity: 1;
+  transform: none;
+  pointer-events: auto;
+  transition: opacity 360ms ease-in-out 60ms, transform 360ms ease-in-out 60ms;
+}
+.lyrics-panel {
+  opacity: 0;
+  transform: translateX(-20px) scale(.985);
+  pointer-events: none;
+  transition: opacity 240ms ease-in-out, transform 240ms ease-in-out;
+  grid-area: 1 / 1;
+  position: relative;
+  height: min(100%, calc(var(--slot-size) + 40px));
+  min-height: 0;
+  container-type: size;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overflow-anchor: none;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+  --lyrics-fade: linear-gradient(to bottom, transparent, var(--white) 14%, var(--white) 84%, transparent);
+  -webkit-mask-image: var(--lyrics-fade);
+  mask-image: var(--lyrics-fade);
+}
+.lyrics-panel::-webkit-scrollbar { display: none }
+.lyrics-panel:focus-visible {
+  --lyrics-fade: none;
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 4px;
+  border-radius: 14px;
+}
+.lyrics-list {
+  display: flex;
+  flex-direction: column;
+  gap: clamp(12px, 2vh, 18px);
+  padding: 40cqh clamp(14px, 2vw, 26px) 46cqh;
+}
+.lyrics-list:has(> p) { padding-block: 14cqh 18cqh }
+.lyric-line {
+  text-align: left;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  color: var(--ink);
+}
+p.lyric-line { font-size: clamp(16px, 2.2vh, 19px); font-weight: 500; line-height: 1.65; opacity: .84 }
+.lyrics-list[data-intro="true"] { --lyric-distant: .34; --lyric-near: .56 }
+button.lyric-line {
+  display: block;
+  align-self: flex-start;
+  max-width: calc(100% + 20px);
+  height: auto;
+  padding: 6px 10px;
+  margin-inline: -10px;
+  border-radius: 10px;
+  font-size: clamp(19px, 2.7vh, 24px);
+  line-height: 1.42;
+  font-weight: 580;
+  opacity: var(--lyric-distant, .30);
+  transform: scale(.92);
+  transform-origin: left center;
+  transition: opacity 280ms var(--ease), transform 280ms var(--ease), color 240ms var(--ease),
+    background-color 180ms var(--ease);
+}
+.lyric-line[data-near="true"] { opacity: var(--lyric-near, .52) }
+button.lyric-line[data-state="active"] { opacity: 1; transform: scale(1); font-weight: 680 }
+button.lyric-line[data-state="active"] .lyric-text {
+  display: inline;
+  background-image: linear-gradient(90deg,
+    var(--lyric-sung-1), var(--lyric-sung-2) calc(var(--lyric-p, -7%) - 10%),
+    var(--lyric-sung-3) var(--lyric-p, -7%), var(--lyric-unsung) calc(var(--lyric-p, -7%) + 7%),
+    var(--lyric-unsung));
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+}
+button.lyric-line[data-state="inactive"]:enabled:hover { opacity: .88 }
+button.lyric-line:enabled:active { background: var(--control) }
+
 @media (max-width: 790px) {
   header { gap: 7px }
   .choose { padding: 0 12px }
@@ -754,13 +883,21 @@ body:has(aside[data-immersive="true"]) .immersive-content {
   h1 { font-size: 19px }
   .empty .choose { margin-top: 12px; height: 36px }
   .immersive { --hero-size: clamp(180px, min(55vh, 100vh - 196px, 72vw), 260px) }
+  .immersive-stage { gap: clamp(18px, 3.5vw, 32px) }
+  .lyrics-panel { height: min(100%, calc(var(--slot-size) + 18px)) }
   .hero-art { --frame-outset: 6px }
-  .immersive-content { padding-block: 18px 14px; gap: 14px }
+  .immersive-content {
+    --slot-size: clamp(164px, min(46vh, 100vh - 208px, 34vw), 232px);
+    --expanded-width: min(460px, 100%);
+    padding-block: 18px 14px;
+    gap: 14px;
+  }
   .immersive-player { gap: 8px }
   .immersive-controls .glass-control { width: 40px; height: 40px }
   .immersive-controls .play { width: 48px; height: 48px }
   body:has(aside[data-immersive="true"]) .immersive-content {
     --hero-size: min(55vh, 100vh - 230px, 72vw, 244px);
+    --slot-size: min(44vh, 100vh - 236px, 33vw, 206px);
     padding-block: 75px 8px;
     gap: 14px;
   }
@@ -783,6 +920,16 @@ body:has(aside[data-immersive="true"]) .immersive-content {
 }
 @media (prefers-reduced-motion: reduce) {
   :root { --immersive-duration: 160ms }
+  .immersive[data-stage] :is(.hero-slot, .hero-art, .lyrics-panel, .immersive-player) { transition: none }
+  .immersive[data-stage] .lyrics-panel { transform: none }
+  /* Preserve the expanded layout throughout the opacity-only exit. */
+  .immersive[data-lyrics="true"] .hero-slot { --cover-shift: 0px }
+  .immersive[data-lyrics="true"] .lyrics-panel { opacity: 1 }
+  .immersive[data-lyrics="true"] .immersive-player { width: var(--expanded-width); max-width: 100% }
+  button.lyric-line[data-state="active"] .lyric-text {
+    background-image: linear-gradient(90deg, var(--lyric-sung-1), var(--lyric-sung-2) 60%, var(--lyric-sung-3));
+  }
+  .lyrics-list button.lyric-line[data-state] { transform: none; transition: opacity 160ms ease-in-out }
   .app-shell[data-immersive="true"], .immersive-content, .art-trigger, .hero-art { transform: none }
   .cover-media { transition: box-shadow 160ms ease-in-out }
   :is(.art-trigger, .hero-art)::before, :is(.art-trigger, .hero-art)::after {
@@ -793,6 +940,6 @@ body:has(aside[data-immersive="true"]) .immersive-content {
   .equalizer i:first-child { height: 60% }
   .equalizer i:last-child { height: 75% }
   .glass-surface, .ambient i, .edge, button { transition: none }
-  button:where(:not(.art-trigger, .hero-art)):enabled:active { transform: none; box-shadow: inset 0 2px 5px var(--shade) }
+  button:where(:not(.art-trigger, .hero-art, .lyric-line)):enabled:active { transform: none; box-shadow: inset 0 2px 5px var(--shade) }
   input::-webkit-slider-thumb { transition: none }
 }

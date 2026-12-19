@@ -1,6 +1,7 @@
 mod audio;
 mod config;
 mod decoder;
+mod lyrics;
 #[cfg(test)]
 mod media_tests;
 mod models;
@@ -8,7 +9,7 @@ mod queue;
 mod scanner;
 
 use audio::{Command, Controller};
-use models::{InitialState, PlayMode, PlaybackSnapshot, ScanEvent};
+use models::{InitialState, PlayMode, PlaybackSnapshot, ScanEvent, TrackLyrics};
 use std::{path::Path, sync::atomic::Ordering};
 use tauri::{AppHandle, Manager, State, async_runtime, ipc::Channel};
 use tauri_plugin_dialog::DialogExt;
@@ -71,6 +72,21 @@ async fn get_track_artwork(
     async_runtime::spawn_blocking(move || scanner::artwork(Path::new(&track_id)))
         .await
         .map_err(|e| format!("读取封面失败：{e}"))
+}
+
+#[tauri::command]
+async fn get_track_lyrics(
+    controller: State<'_, Controller>,
+    track_id: String,
+) -> Result<Option<TrackLyrics>, String> {
+    let (tx, mut rx) = async_runtime::channel(1);
+    controller.send(Command::HasTrack(track_id.clone(), tx))?;
+    if rx.recv().await != Some(true) {
+        return Ok(None);
+    }
+    async_runtime::spawn_blocking(move || lyrics::lyrics(Path::new(&track_id)))
+        .await
+        .map_err(|e| format!("读取歌词失败：{e}"))
 }
 
 #[tauri::command]
@@ -137,6 +153,7 @@ pub fn run() {
             pick_directory,
             scan_directory,
             get_track_artwork,
+            get_track_lyrics,
             play_track,
             toggle_play,
             next_track,

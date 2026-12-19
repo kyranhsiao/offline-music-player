@@ -1,5 +1,19 @@
 use serde::{Deserialize, Serialize};
 
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct LyricLine {
+    pub time_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_ms: Option<u64>,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct TrackLyrics {
+    pub synced: bool,
+    pub lines: Vec<LyricLine>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Track {
     pub id: String,

@@ -28,8 +28,8 @@ Directory-first cross-platform desktop music player backed by a single-authority
 
 - **Audio formats**: MP3, M4A (AAC-LC / ALAC), FLAC, WAV, Ogg Vorbis, Ogg Opus via Rust backend.
 - **Core features**: Native directory picker, last-directory persistence, manual rescan, virtualized track list (`#`, title, artist, album, duration), click/Enter to play, current track indication, unplayable track marking, four playback modes (sequential, list loop, single loop, shuffle with cross-round history), scrubbing timeline, volume and mute control, error alerts.
-- **Permitted extensions**: Extending the Rust backend with `lofty` embedded cover-art extraction to supply real album artwork and ambient backdrop tinting; System/Light/Dark appearance cycling; minimal album-cover-triggered Immersive Mode (centered artwork, title/artist/album, progress scrubber, previous/play-pause/next controls).
-- **Explicit non-goals**: No unrelated feature expansion (no playlists DB, equalizer, lyrics, or cloud sync).
+- **Permitted extensions**: Extending the Rust backend with on-demand `lofty` embedded cover-art and embedded lyrics extraction to supply real album artwork, ambient backdrop tinting, and dynamic synchronized lyrics; System/Light/Dark appearance cycling; portable USB config storage; minimal album-cover-triggered Immersive Mode (solo centered artwork when no lyrics exist, or two-column scrolling dynamic lyrics on the left and artwork on the right when embedded lyrics exist, above bottom metadata, progress scrubber, and previous/play-pause/next controls).
+- **Explicit non-goals**: No unrelated feature expansion (no playlists DB, equalizer, online lyrics fetching, or cloud sync).
 - **Technical constraints**: Tauri v2 CSP (`default-src 'self'; connect-src ipc: http://ipc.localhost; style-src 'self' 'unsafe-inline'; img-src 'self' data:`) disallows external fonts or remote assets; virtualized scrolling must stay decoupled from playback position ticks.
 
 ## Brand Commitments

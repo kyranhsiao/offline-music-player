@@ -10,6 +10,10 @@ export type Track = {
   unplayable: boolean
 }
 
+export type LyricLine = { time_ms: number | null; end_ms?: number | null; text: string }
+export type TrackLyrics = { synced: boolean; lines: LyricLine[] }
+export type ImmersiveStage = 'closed' | 'centered' | 'expanded' | 'collapsing'
+
 type Metadata = Pick<Track, 'id' | 'title' | 'artist' | 'album' | 'duration_ms'>
 
 export type ScanEvent = { scan_id: number } & (

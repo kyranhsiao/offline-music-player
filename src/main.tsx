@@ -6,9 +6,10 @@ import { Icon } from './Icon'
 import { PlayerBar } from './PlayerBar'
 import { TrackTable } from './TrackTable'
 import { useArtwork } from './artwork'
+import { useLyrics } from './lyrics'
 import {
   desktopOnly, formatError, isTauri, themes,
-  type InitialState, type Playback, type PlayerError, type ScanEvent, type Send, type Theme, type Track,
+  type ImmersiveStage, type InitialState, type Playback, type PlayerError, type ScanEvent, type Send, type Theme, type Track,
 } from './types'
 import './style.css'
 
@@ -26,6 +27,49 @@ function Appearance({ theme, onTheme }: { theme: Theme; onTheme: (next: Theme) =
   return <button className="theme" title={label} aria-label={label} onClick={() => onTheme(next)}>
     <Icon name={themeIcons[theme]}/>
   </button>
+}
+
+const motion = window.matchMedia('(prefers-reduced-motion: reduce)')
+
+function useImmersive(hasTrack: boolean, hasLyrics: boolean) {
+  const [stage, setStage] = useState<ImmersiveStage>('closed')
+  const [reduced, setReduced] = useState(motion.matches)
+
+  useEffect(() => {
+    const update = () => setReduced(motion.matches)
+    motion.addEventListener('change', update)
+    return () => motion.removeEventListener('change', update)
+  }, [])
+
+  useLayoutEffect(() => {
+    if (stage === 'closed') return
+    if (!hasTrack || (stage === 'collapsing' && reduced)) {
+      setStage('closed')
+      return
+    }
+    if (reduced) {
+      setStage(hasLyrics ? 'expanded' : 'centered')
+      return
+    }
+    let timer: number | undefined
+    if (stage === 'centered' && hasLyrics) {
+      timer = window.setTimeout(() => setStage('expanded'), 320)
+    } else if (stage === 'expanded' && !hasLyrics) {
+      // Allow a fast IPC reply to replace lyrics without folding between tracks.
+      timer = window.setTimeout(() => setStage('centered'), 60)
+    }
+    return () => window.clearTimeout(timer)
+  }, [stage, hasTrack, hasLyrics, reduced])
+
+  const close = useCallback(() => {
+    setStage(current => !reduced && (current === 'expanded' || current === 'collapsing')
+      ? 'collapsing' : 'closed')
+  }, [reduced])
+  const open = () => setStage(reduced && hasLyrics ? 'expanded' : 'centered')
+  const finishClose = useCallback(() => {
+    setStage(current => current === 'collapsing' ? 'closed' : current)
+  }, [])
+  return { stage, open, close, finishClose, reduced }
 }
 
 function App() {
@@ -53,9 +97,9 @@ function App() {
   const [progress, setProgress] = useState<number | null>(null)
   const [error, setError] = useState('')
   const [picking, setPicking] = useState(false)
-  const [immersive, setImmersive] = useState(false)
   const [scanId, setScanId] = useState(0)
   const { url, colors } = useArtwork(state.track_id, scanId)
+  const lyrics = useLyrics(state.track_id, scanId)
   const generation = useRef(0)
   const indices = useRef(new Map<string, number>())
   // A seek reply and its state event can arrive in either order.
@@ -175,16 +219,15 @@ function App() {
 
   const index = state.track_id ? indices.current.get(state.track_id) : undefined
   const track = index === undefined ? undefined : tracks[index]
-  useLayoutEffect(() => {
-    if (!track) setImmersive(false)
-  }, [track])
+  const { stage, open, close, finishClose, reduced } = useImmersive(Boolean(track), Boolean(lyrics?.lines.length))
+  const immersive = stage !== 'closed'
 
   useEffect(() => {
     function shortcuts(e: KeyboardEvent) {
       if (e.defaultPrevented || e.isComposing || e.altKey) return
       if (immersive && e.key === 'Escape') {
         e.preventDefault()
-        setImmersive(false)
+        close()
       } else if (e.code === 'Space' && !e.metaKey && !e.ctrlKey) {
         if (e.target instanceof Element && e.target.closest('button,input,textarea,select,[contenteditable]')) return
         e.preventDefault()
@@ -196,7 +239,7 @@ function App() {
     }
     window.addEventListener('keydown', shortcuts)
     return () => window.removeEventListener('keydown', shortcuts)
-  }, [send, immersive])
+  }, [send, immersive, close])
 
   const scanning = progress !== null
   const ambient = colors ? {
@@ -218,8 +261,8 @@ function App() {
       </header>
       <TrackTable tracks={tracks} active={state.track_id} playing={state.playing} directory={directory}
         scanning={scanning} send={send} pick={pick} picking={picking}/>
-      <PlayerBar state={state} onPlayback={onPlayback} track={track} artwork={url}
-        immersive={immersive} onOpenImmersive={() => setImmersive(true)} onCloseImmersive={() => setImmersive(false)}
+      <PlayerBar state={state} onPlayback={onPlayback} track={track} artwork={url} lyrics={lyrics}
+        stage={stage} reduced={reduced} onOpenImmersive={open} onCloseImmersive={close} onCollapsed={finishClose}
         disabled={!tracks.length} report={setError} send={send}/>
     </div>
     {error && <aside role="alert" className="glass-surface" data-immersive={immersive}><Icon name="alert"/><span>{error}</span>

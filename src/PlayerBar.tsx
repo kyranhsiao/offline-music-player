@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState, type CSSProperties } from 'react'
+import { memo, useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
@@ -6,13 +6,13 @@ import { ImmersiveView } from './ImmersiveView'
 import { Icon } from './Icon'
 import {
   desktopOnly, formatError, formatTime, isTauri, modes,
-  type Playback, type Position, type Send, type Track,
+  type ImmersiveStage, type Playback, type Position, type Send, type Track, type TrackLyrics,
 } from './types'
 
 const labels = { sequential: '顺序播放', list_loop: '列表循环', single_loop: '单曲循环', shuffle: '随机播放' }
 
 // Keep the closing frame intact while subsequent ticks update only the dock.
-const ImmersiveDialog = memo(ImmersiveView, (prev, next) => !prev.open && !next.open)
+const ImmersiveDialog = memo(ImmersiveView, (prev, next) => prev.stage === 'closed' && next.stage === 'closed')
 
 function fill(value: number, max: number) {
   return { '--fill': (max ? Math.min(100, value * 100 / max) : 0) + '%' } as CSSProperties
@@ -32,16 +32,20 @@ type Props = {
   onPlayback: (snapshot: Playback) => void
   track?: Track
   artwork: string | null
+  lyrics: TrackLyrics | null
   send: Send
   report: (message: string) => void
   disabled: boolean
-  immersive: boolean
+  stage: ImmersiveStage
+  reduced: boolean
   onOpenImmersive: () => void
   onCloseImmersive: () => void
+  onCollapsed: () => void
 }
 
 export function PlayerBar({
-  state, onPlayback, track, artwork, send, report, disabled, immersive, onOpenImmersive, onCloseImmersive,
+  state, onPlayback, track, artwork, lyrics, send, report, disabled, stage, reduced,
+  onOpenImmersive, onCloseImmersive, onCollapsed,
 }: Props) {
   const trigger = useRef<HTMLButtonElement>(null)
   const [tick, setTick] = useState<Position>(state)
@@ -68,7 +72,7 @@ export function PlayerBar({
     setPreview(null)
   }, [state.playback_id])
 
-  async function seek(ms: number) {
+  const seek = useCallback(async (ms: number) => {
     if (!isTauri) return report(desktopOnly)
     const request = ++seekRequest.current
     setPreview(ms)
@@ -80,7 +84,7 @@ export function PlayerBar({
     } finally {
       if (request === seekRequest.current && !dragging.current) setPreview(null)
     }
-  }
+  }, [state.playback_id, onPlayback, report])
 
   function cancelSeek() {
     if (!dragging.current) return
@@ -145,7 +149,7 @@ export function PlayerBar({
     <footer className="glass-surface">
       <section className="now">
         {track ? <button type="button" ref={trigger} className="art art-trigger"
-          aria-label="进入沉浸模式" title="进入沉浸模式" aria-expanded={immersive} onClick={onOpenImmersive}>
+          aria-label="进入沉浸模式" title="进入沉浸模式" aria-expanded={stage !== 'closed'} onClick={onOpenImmersive}>
           <span className="cover-media">
             {artwork ? <img key={track.id} src={artwork} alt="" draggable={false}/> : <Icon name="wave" size={24}/>}
           </span>
@@ -178,8 +182,9 @@ export function PlayerBar({
           onLostPointerCapture={() => setVolume(null)} onBlur={() => setVolume(null)}/>
       </section>
     </footer>
-    {createPortal(<ImmersiveDialog open={immersive} onClose={onCloseImmersive} trigger={trigger}
+    {createPortal(<ImmersiveDialog stage={stage} reduced={reduced} onClose={onCloseImmersive} onCollapsed={onCollapsed} trigger={trigger}
       track={track} details={details} artwork={artwork} playing={state.playing}
+      lyrics={lyrics} elapsed={elapsed} duration={duration} previewing={preview !== null} onSeek={seek}
       timeline={timeline} controls={controls}/>, document.body)}
   </>
 }
