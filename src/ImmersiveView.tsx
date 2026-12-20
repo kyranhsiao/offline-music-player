@@ -1,5 +1,5 @@
-import { memo, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react'
-import { Icon } from './Icon'
+import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react'
+import defaultCover from './assets/default-cover.jpg'
 import type { ImmersiveStage, LyricLine, Track, TrackLyrics } from './types'
 
 type Props = {
@@ -8,7 +8,6 @@ type Props = {
   duration: number | null
   previewing: boolean
   onClose: () => void
-  onCollapsed: () => void
   trigger: RefObject<HTMLButtonElement | null>
   track?: Track
   details?: string
@@ -53,12 +52,11 @@ type LyricsProps = Pick<Props, 'elapsed' | 'duration' | 'playing' | 'reduced' | 
   trackId?: string
   active: number
   open: boolean
-  live: boolean
   dialog: RefObject<HTMLDivElement | null>
 }
 
 const LyricsPanel = memo(function LyricsPanel({
-  lyrics, trackId, active, open, live, dialog, onSeek, elapsed, duration, playing, reduced,
+  lyrics, trackId, active, open, dialog, onSeek, elapsed, duration, playing, reduced,
 }: LyricsProps) {
   const panel = useRef<HTMLDivElement>(null)
   const resume = useRef<number | undefined>(undefined)
@@ -67,9 +65,15 @@ const LyricsPanel = memo(function LyricsPanel({
   const activeLine = useRef<HTMLButtonElement>(null)
   const anchor = useRef<{ trackId?: string; line: LyricLine; ms: number; at: number } | null>(null)
 
+  // Closing stops the clock but keeps the last painted phrase through the fade.
   useLayoutEffect(() => {
     const node = activeLine.current
-    if (!node || reduced || active < 0 || !live) {
+    return () => { node?.style.removeProperty('--lyric-p') }
+  }, [active, lyrics, trackId, reduced])
+
+  useLayoutEffect(() => {
+    const node = activeLine.current
+    if (!node || reduced || active < 0 || !open) {
       anchor.current = null
       return
     }
@@ -92,11 +96,8 @@ const LyricsPanel = memo(function LyricsPanel({
       if (playing && progress < 1) frame = requestAnimationFrame(draw)
     }
     draw(at)
-    return () => {
-      cancelAnimationFrame(frame)
-      node.style.removeProperty('--lyric-p')
-    }
-  }, [active, lyrics, trackId, elapsed, duration, live, playing, reduced])
+    return () => cancelAnimationFrame(frame)
+  }, [active, lyrics, trackId, elapsed, duration, open, playing, reduced])
 
   function clearPause() {
     window.clearTimeout(resume.current)
@@ -123,6 +124,7 @@ const LyricsPanel = memo(function LyricsPanel({
     return () => {
       clearPause()
       observer.disconnect()
+      node.scrollTo({ top: node.scrollTop, behavior: 'instant' })
     }
   }, [open, lyrics])
 
@@ -164,47 +166,70 @@ const LyricsPanel = memo(function LyricsPanel({
 })
 
 export function ImmersiveView({
-  stage, reduced, onClose, onCollapsed, trigger, track, details, artwork, lyrics, elapsed, duration, previewing,
+  stage, reduced, onClose, trigger, track, details, artwork, lyrics, elapsed, duration, previewing,
   onSeek, playing, timeline, controls,
 }: Props) {
   const open = stage !== 'closed'
   const dialog = useRef<HTMLDivElement>(null)
-  const slot = useRef<HTMLDivElement>(null)
   const wasOpen = useRef(false)
   const [resizable, setResizable] = useState(false)
 
+  const [layout, setLayout] = useState<'centered' | 'expanded'>('centered')
+  if (stage !== 'closed' && layout !== stage) setLayout(stage)
+
+  // Pin in-flight transitions before disabling them, including a click during a track switch.
+  const frozen = useRef<HTMLElement[]>([])
+  const close = useCallback(() => {
+    const nodes = dialog.current?.querySelectorAll<HTMLElement>(
+      '.immersive-content, .hero-slot, .hero-art, .lyrics-panel, .immersive-player')
+    const snapshots = Array.from(nodes ?? [], node => {
+      const { transform, opacity, width, height } = getComputedStyle(node)
+      return { node, transform, opacity, width, height }
+    }).filter(({ node }) => node.matches('.hero-art') || node.getAnimations().length)
+    for (const { node, ...style } of snapshots) {
+      Object.assign(node.style, style, { transitionProperty: 'none' })
+      frozen.current.push(node)
+    }
+    onClose()
+  }, [onClose])
+
+  // Keep outgoing lyrics through a solo transition or a direct exit.
+  const [previous, setPrevious] = useState<TrackLyrics | null>(null)
   useLayoutEffect(() => {
-    const node = slot.current
-    if (!node || stage !== 'collapsing') return
-    // Paint the centered cover before starting the dialog fade.
-    let frame = 0
-    function settled(event: TransitionEvent) {
-      if (event.target !== node || event.propertyName !== 'transform') return
-      frame = requestAnimationFrame(() => { frame = requestAnimationFrame(onCollapsed) })
+    if (reduced || (open && !wasOpen.current && !lyrics?.lines.length)) return setPrevious(null)
+    if (open && lyrics?.lines.length) return setPrevious(lyrics)
+    if (previous && (!open || stage === 'centered')) {
+      const timer = window.setTimeout(() => setPrevious(null), open ? 360 : 400)
+      return () => window.clearTimeout(timer)
     }
-    node.addEventListener('transitionend', settled)
-    const fallback = window.setTimeout(onCollapsed, 460)
-    return () => {
-      node.removeEventListener('transitionend', settled)
-      cancelAnimationFrame(frame)
-      window.clearTimeout(fallback)
-    }
-  }, [stage, onCollapsed])
+  }, [lyrics, open, stage, reduced, previous])
 
   useLayoutEffect(() => {
-    if (open) dialog.current?.focus({ preventScroll: true })
-    else if (wasOpen.current) trigger.current?.focus({ preventScroll: true })
+    if (open) {
+      for (const node of frozen.current) {
+        for (const key of ['transform', 'opacity', 'width', 'height', 'transition-property']) node.style.removeProperty(key)
+      }
+      frozen.current = []
+      dialog.current?.focus({ preventScroll: true })
+    } else if (wasOpen.current) trigger.current?.focus({ preventScroll: true })
     wasOpen.current = open
     if (!open) {
       setResizable(false)
       return
     }
 
-    // The memoized closed dialog may still have the preceding track's size.
-    const frame = requestAnimationFrame(() => setResizable(true))
+    // Paint the new centered layout once before enabling size transitions.
+    let frame = requestAnimationFrame(() => {
+      frame = requestAnimationFrame(() => setResizable(true))
+    })
 
     // WebKit can skip buttons during native Tab navigation.
-    function cycleFocus(e: KeyboardEvent) {
+    function shortcuts(e: KeyboardEvent) {
+      if (e.key === 'Escape' && !e.defaultPrevented && !e.isComposing && !e.altKey) {
+        e.preventDefault()
+        close()
+        return
+      }
       if (e.key !== 'Tab' || e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || !dialog.current) return
       const items = Array.from(dialog.current.querySelectorAll<HTMLElement>('button:enabled:not([tabindex="-1"]), input:enabled, [tabindex="0"]'))
       const dismiss = document.querySelector<HTMLButtonElement>('aside[data-immersive="true"] button')
@@ -214,43 +239,33 @@ export function ImmersiveView({
       e.preventDefault()
       items[next].focus({ preventScroll: true })
     }
-    document.addEventListener('keydown', cycleFocus)
+    window.addEventListener('keydown', shortcuts)
     return () => {
       cancelAnimationFrame(frame)
-      document.removeEventListener('keydown', cycleFocus)
+      window.removeEventListener('keydown', shortcuts)
     }
-  }, [open, trigger])
+  }, [open, trigger, close])
 
-  // Keep the outgoing panel until its cover has returned to center.
-  const [previous, setPrevious] = useState<TrackLyrics | null>(null)
-  useLayoutEffect(() => {
-    if (!open || reduced) return setPrevious(null)
-    if (lyrics?.lines.length) return setPrevious(lyrics)
-    if (stage === 'centered') {
-      const timer = window.setTimeout(() => setPrevious(null), 360)
-      return () => window.clearTimeout(timer)
-    }
-  }, [lyrics, open, stage, reduced])
   const shown = lyrics?.lines.length ? lyrics : previous
   const cover = <button type="button" className="hero-art" data-playing={playing}
-    aria-label="退出沉浸模式" title="点击封面退出沉浸模式 (Esc)" onClick={onClose}>
+    aria-label="退出沉浸模式" title="点击封面退出沉浸模式 (Esc)" onClick={close}>
     <span className="cover-media">
-      {artwork ? <img key={track?.id} src={artwork} alt="" draggable={false}/> : <Icon name="wave" size={84}/>}
+      <img key={artwork ? track?.id : 'default'} src={artwork ?? defaultCover} alt="" draggable={false}/>
     </span>
   </button>
 
   return <div ref={dialog} className="immersive" role="dialog" aria-modal="true" aria-label="沉浸播放模式"
-    data-stage={stage} data-lyrics={Boolean(shown)} data-returning-solo={stage === 'centered' && shown !== lyrics}
+    data-stage={stage} data-layout={layout} data-lyrics={Boolean(shown)}
+    data-returning-solo={layout === 'centered' && shown !== lyrics}
     data-state={open ? 'open' : 'closed'} data-resizable={open && resizable} inert={!open} aria-hidden={!open} tabIndex={-1}>
     {artwork ? <img className="immersive-wash" src={artwork} alt="" draggable={false}/>
       : <div className="ambient" aria-hidden="true"><i/><i/><i/></div>}
     <div className="immersive-content">
       <div className="immersive-stage">
         {shown && <LyricsPanel lyrics={shown} trackId={track?.id} active={currentLine(shown, elapsed)}
-          live={shown === lyrics && (stage === 'expanded' || stage === 'collapsing')}
           open={stage === 'expanded' && shown === lyrics} dialog={dialog} onSeek={onSeek}
           elapsed={elapsed} duration={duration} playing={playing && !previewing} reduced={reduced}/>}
-        <div className="hero-slot" ref={slot}>{cover}</div>
+        <div className="hero-slot">{cover}</div>
       </div>
       <div className="immersive-player">
         <div className="immersive-meta">

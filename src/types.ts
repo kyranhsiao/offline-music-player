@@ -12,7 +12,7 @@ export type Track = {
 
 export type LyricLine = { time_ms: number | null; end_ms?: number | null; text: string }
 export type TrackLyrics = { synced: boolean; lines: LyricLine[] }
-export type ImmersiveStage = 'closed' | 'centered' | 'expanded' | 'collapsing'
+export type ImmersiveStage = 'closed' | 'centered' | 'expanded'
 
 type Metadata = Pick<Track, 'id' | 'title' | 'artist' | 'album' | 'duration_ms'>
 
@@ -56,7 +56,15 @@ export type PlayerError = { message: string; track_id: string | null }
 export type Send = (command: string, args?: Record<string, unknown>) => void
 
 export const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
-export const desktopOnly = '请在桌面应用 MusicPlay 中使用本地播放功能。'
+export const desktopOnly = '请在桌面应用 MusicPlayer 中使用本地播放功能。'
+
+// Keep verbatim paths for IPC, but hide drive and UNC prefixes in the header.
+export function formatDirectory(path: string): string {
+  if (!path.startsWith('\\\\?\\')) return path
+  const rest = path.slice(4)
+  if (/^UNC\\/i.test(rest)) return '\\\\' + rest.slice(4)
+  return /^[a-z]:(?:[\\/]|$)/i.test(rest) ? rest : path
+}
 
 export function formatError(error: unknown, fallback = '操作失败，请重试。'): string {
   const message = error instanceof Error ? error.message : error

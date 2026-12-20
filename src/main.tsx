@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { createRoot } from 'react-dom/client'
 import { Channel, invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
@@ -7,8 +7,9 @@ import { PlayerBar } from './PlayerBar'
 import { TrackTable } from './TrackTable'
 import { useArtwork } from './artwork'
 import { useLyrics } from './lyrics'
+import { filterTracks, parseSearchTerms } from './search'
 import {
-  desktopOnly, formatError, isTauri, themes,
+  desktopOnly, formatDirectory, formatError, isTauri, themes,
   type ImmersiveStage, type InitialState, type Playback, type PlayerError, type ScanEvent, type Send, type Theme, type Track,
 } from './types'
 import './style.css'
@@ -43,7 +44,7 @@ function useImmersive(hasTrack: boolean, hasLyrics: boolean) {
 
   useLayoutEffect(() => {
     if (stage === 'closed') return
-    if (!hasTrack || (stage === 'collapsing' && reduced)) {
+    if (!hasTrack) {
       setStage('closed')
       return
     }
@@ -61,15 +62,9 @@ function useImmersive(hasTrack: boolean, hasLyrics: boolean) {
     return () => window.clearTimeout(timer)
   }, [stage, hasTrack, hasLyrics, reduced])
 
-  const close = useCallback(() => {
-    setStage(current => !reduced && (current === 'expanded' || current === 'collapsing')
-      ? 'collapsing' : 'closed')
-  }, [reduced])
+  const close = useCallback(() => setStage('closed'), [])
   const open = () => setStage(reduced && hasLyrics ? 'expanded' : 'centered')
-  const finishClose = useCallback(() => {
-    setStage(current => current === 'collapsing' ? 'closed' : current)
-  }, [])
-  return { stage, open, close, finishClose, reduced }
+  return { stage, open, close, reduced }
 }
 
 function App() {
@@ -92,7 +87,17 @@ function App() {
   const themeChanged = useRef(false)
 
   const [directory, setDirectory] = useState<string | null>(null)
+  const prevDirectory = useRef<string | null>(null)
   const [tracks, setTracks] = useState<Track[]>([])
+  const [query, setQuery] = useState('')
+  const searchRef = useRef<HTMLInputElement>(null)
+  const tableRef = useRef<{ focusFirst: () => void }>(null)
+  const searchTerms = useMemo(() => parseSearchTerms(query), [query])
+  const filteredTracks = useMemo(() => filterTracks(tracks, searchTerms), [tracks, searchTerms])
+  const clearAndFocus = useCallback(() => {
+    setQuery('')
+    searchRef.current?.focus()
+  }, [])
   const [state, setState] = useState(idle)
   const [progress, setProgress] = useState<number | null>(null)
   const [error, setError] = useState('')
@@ -118,6 +123,8 @@ function App() {
   }
 
   const replace = useCallback((path: string | null, items: Track[]) => {
+    if (path !== prevDirectory.current || !items.length) setQuery('')
+    prevDirectory.current = path
     indices.current = new Map(items.map((track, i) => [track.id, i]))
     setDirectory(path)
     setTracks(items)
@@ -219,28 +226,35 @@ function App() {
 
   const index = state.track_id ? indices.current.get(state.track_id) : undefined
   const track = index === undefined ? undefined : tracks[index]
-  const { stage, open, close, finishClose, reduced } = useImmersive(Boolean(track), Boolean(lyrics?.lines.length))
+  const { stage, open, close, reduced } = useImmersive(Boolean(track), Boolean(lyrics?.lines.length))
   const immersive = stage !== 'closed'
 
   useEffect(() => {
     function shortcuts(e: KeyboardEvent) {
       if (e.defaultPrevented || e.isComposing || e.altKey) return
-      if (immersive && e.key === 'Escape') {
+      if (!immersive && e.key === 'Escape' && (query || document.activeElement === searchRef.current)) {
         e.preventDefault()
-        close()
+        if (query) setQuery('')
+        else searchRef.current?.blur()
+      } else if (!immersive && tracks.length && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f') {
+        e.preventDefault()
+        searchRef.current?.focus()
+        searchRef.current?.select()
       } else if (e.code === 'Space' && !e.metaKey && !e.ctrlKey) {
         if (e.target instanceof Element && e.target.closest('button,input,textarea,select,[contenteditable]')) return
         e.preventDefault()
         if (!e.repeat) send('toggle_play')
       } else if ((e.metaKey || e.ctrlKey) && ['ArrowLeft', 'ArrowRight'].includes(e.key)) {
+        if (e.target instanceof Element && e.target.closest('input,textarea,[contenteditable]')) return
         e.preventDefault()
         send(e.key === 'ArrowLeft' ? 'prev_track' : 'next_track')
       }
     }
     window.addEventListener('keydown', shortcuts)
     return () => window.removeEventListener('keydown', shortcuts)
-  }, [send, immersive, close])
+  }, [send, immersive, tracks.length, query])
 
+  const displayDirectory = directory ? formatDirectory(directory) : null
   const scanning = progress !== null
   const ambient = colors ? {
     '--ambient-1': colors[0], '--ambient-2': colors[1], '--ambient-3': colors[2],
@@ -254,15 +268,31 @@ function App() {
           disabled={!directory} onClick={() => directory && scan(directory)}>
           <Icon name="refresh" size={16}/>
         </button>
-        <span className="path" title={directory ?? undefined}>{directory ?? '尚未选择目录'}</span>
+        <span className="path" title={displayDirectory ?? undefined}>{displayDirectory ?? '尚未选择目录'}</span>
         {scanning && <span role="status" className="scanning">正在扫描{progress ? ' ' + progress : ''}</span>}
-        <span className="count">{tracks.length} 首</span>
+        <span className="count">{searchTerms.length > 0 && `${filteredTracks.length} / `}{tracks.length} 首</span>
+        <div className="search" data-empty={!query || undefined} data-disabled={!tracks.length || undefined}>
+          <Icon name="search" size={14}/>
+          <input ref={searchRef} type="search" value={query} disabled={!tracks.length}
+            placeholder="搜索歌曲、歌手、专辑" aria-label="搜索歌曲、歌手或专辑" spellCheck={false} autoComplete="off"
+            onChange={e => setQuery(e.target.value)} onKeyDown={e => {
+              if (e.key !== 'ArrowDown' || e.nativeEvent.isComposing || !filteredTracks.length) return
+              e.preventDefault()
+              tableRef.current?.focusFirst()
+            }}/>
+          {query && tracks.length > 0 && <button type="button" className="search-clear" title="清除搜索" aria-label="清除搜索"
+            onClick={clearAndFocus}><Icon name="close" size={13}/></button>}
+        </div>
         <Appearance theme={theme} onTheme={changeTheme}/>
       </header>
-      <TrackTable tracks={tracks} active={state.track_id} playing={state.playing} directory={directory}
+      <span className="sr-only" role="status" aria-live="polite">
+        {searchTerms.length ? filteredTracks.length ? `找到 ${filteredTracks.length} 首匹配歌曲` : '未找到匹配的歌曲' : ''}
+      </span>
+      <TrackTable ref={tableRef} tracks={filteredTracks} totalCount={tracks.length} query={query} searchTerms={searchTerms}
+        onClearSearch={clearAndFocus} active={state.track_id} playing={state.playing} directory={directory}
         scanning={scanning} send={send} pick={pick} picking={picking}/>
       <PlayerBar state={state} onPlayback={onPlayback} track={track} artwork={url} lyrics={lyrics}
-        stage={stage} reduced={reduced} onOpenImmersive={open} onCloseImmersive={close} onCollapsed={finishClose}
+        stage={stage} reduced={reduced} onOpenImmersive={open} onCloseImmersive={close}
         disabled={!tracks.length} report={setError} send={send}/>
     </div>
     {error && <aside role="alert" className="glass-surface" data-immersive={immersive}><Icon name="alert"/><span>{error}</span>

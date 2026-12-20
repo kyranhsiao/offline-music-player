@@ -1864,7 +1864,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "musicplay"
+name = "musicplayer"
 version = "0.1.0"
 dependencies = [
  "lofty",

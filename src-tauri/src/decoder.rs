@@ -245,7 +245,7 @@ impl SymphoniaSource {
         };
         let failure = failed.clone();
         thread::Builder::new()
-            .name("musicplay-decoder".into())
+            .name("musicplayer-decoder".into())
             .spawn(move || {
                 let result = decode(&mut producer);
                 // Deliver all valid samples and publish failure before disconnecting.

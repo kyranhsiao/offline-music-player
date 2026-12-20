@@ -14,6 +14,7 @@
   --lyric-sung-1: #0f5c44;
   --lyric-sung-2: #166f53;
   --lyric-sung-3: #239671;
+  --match-active: var(--lyric-sung-1);
   --lyric-unsung: rgb(19 28 25 / .62);
   --accent-shadow: rgb(18 110 82 / .22);
   --accent-shade: rgb(0 0 0 / .04);
@@ -109,6 +110,7 @@
   --lyric-sung-1: #35a882;
   --lyric-sung-2: #5ec9a4;
   --lyric-sung-3: #9df0d2;
+  --match-active: var(--lyric-sung-3);
   --lyric-unsung: rgb(242 248 245 / .60);
   --accent-shadow: rgb(0 0 0 / .36);
   --selection: rgb(94 201 164 / .24);
@@ -159,6 +161,7 @@
     --lyric-sung-1: #35a882;
     --lyric-sung-2: #5ec9a4;
     --lyric-sung-3: #9df0d2;
+    --match-active: var(--lyric-sung-3);
     --lyric-unsung: rgb(242 248 245 / .60);
     --accent-shadow: rgb(0 0 0 / .36);
     --selection: rgb(94 201 164 / .24);
@@ -203,9 +206,13 @@ body, h1, p { margin: 0 }
   position: absolute;
   inset: 0;
   isolation: isolate;
-  transition: transform var(--immersive-duration) ease-in-out, opacity var(--immersive-duration) ease-in-out;
+  transition: transform var(--immersive-duration) ease-out, opacity var(--immersive-duration) ease-out;
 }
-.app-shell[data-immersive="true"] { transform: scale(.975); opacity: .25 }
+.app-shell[data-immersive="true"] {
+  transform: scale(.975);
+  opacity: .25;
+  transition-timing-function: ease-in-out;
+}
 ::selection { background: var(--selection); color: var(--ink) }
 :focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px }
 svg { flex: none }
@@ -338,6 +345,61 @@ header {
   padding: 4px 10px;
   border-radius: 999px;
 }
+.search {
+  flex: 0 0 clamp(188px, 24.5vw, 256px);
+  min-width: 0;
+  height: 34px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 6px 0 11px;
+  border-radius: 999px;
+  background-color: var(--control);
+  background-image: linear-gradient(180deg, var(--hover), transparent 65%);
+  box-shadow: inset 0 1px 2px var(--shade), inset 0 -1px .5px var(--sheen), 0 0 0 .5px var(--control);
+  transition: background-color .18s var(--ease), box-shadow .18s var(--ease);
+}
+.search:where(:not([data-disabled="true"]):hover) {
+  background-color: var(--hover);
+}
+.search:focus-within {
+  background-color: var(--sheen);
+  box-shadow: inset 0 1px 2px var(--shade), inset 0 -1px .5px var(--edge), 0 0 0 .5px var(--control);
+}
+.search:focus-within > svg { color: var(--accent-text) }
+.search:has(input:focus-visible) { outline: 2px solid var(--focus-ring); outline-offset: 2px }
+.search input:focus-visible { outline: none }
+.search[data-disabled="true"] { opacity: .45; cursor: default }
+.search input:disabled { opacity: 1 }
+.search > svg {
+  color: var(--sub);
+  pointer-events: none;
+  transition: color .18s var(--ease);
+}
+.search input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  font: inherit;
+  color: var(--ink);
+  caret-color: var(--accent-text);
+  -webkit-user-select: text;
+  user-select: text;
+}
+.search input::placeholder { color: var(--sub); opacity: .82 }
+.search input::-webkit-search-decoration,
+.search input::-webkit-search-cancel-button,
+.search input::-webkit-search-results-button,
+.search input::-webkit-search-results-decoration {
+  -webkit-appearance: none;
+  appearance: none;
+  display: none;
+}
+.search-clear { width: 24px; height: 24px; min-width: 24px; color: var(--sub) }
+.search-clear:enabled:hover { color: var(--ink) }
 
 main, .table-frame, .table-scroll {
   position: absolute;
@@ -433,6 +495,15 @@ main:not(.table-stage) {
 .active .title { font-weight: 600 }
 .failed .index { color: var(--warn) }
 .failed .title { color: var(--sub) }
+mark.match {
+  background: var(--jade-wash);
+  color: var(--accent-text);
+  border-radius: 4px;
+  padding: 0 1px;
+  font-weight: 600;
+}
+.row.active mark.match { background: var(--selection); color: var(--match-active) }
+.row.failed mark.match { background: var(--hover); color: var(--sub) }
 .equalizer { display: flex; align-items: end; height: 15px; gap: 2px }
 .equalizer i {
   width: 3px;
@@ -480,6 +551,15 @@ main:not(.table-stage) {
 .record::after { inset: 12px }
 h1 { font-size: 22px; font-weight: 650; letter-spacing: .01em }
 .empty p { margin-top: 6px; font-size: 14px; color: var(--sub) }
+.empty-query { max-width: min(46ch, 86vw) }
+.empty-term {
+  display: inline-block;
+  max-width: min(22ch, 46vw);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
+}
 .empty .choose { margin-top: 22px; padding: 0 21px; height: 38px }
 
 footer {
@@ -503,9 +583,16 @@ footer section, .now > div { min-width: 0 }
 }
 .art:not(.art-trigger) {
   overflow: hidden;
-  color: var(--sub);
-  background: linear-gradient(135deg, var(--sheen), transparent), var(--control);
-  box-shadow: inset 0 1px .5px var(--glint), 0 2px 6px -2px var(--shade);
+  border: 1px solid var(--edge);
+  color: var(--accent-text);
+  background: linear-gradient(145deg, var(--glint), transparent 48%, var(--sheen)),
+    radial-gradient(circle at 55% 60%, var(--jade-wash), transparent 75%), var(--control);
+  box-shadow: inset 0 1px 1px var(--glint), inset 0 -2px 4px var(--sheen), 0 2px 6px -2px var(--shade);
+}
+/* Tone down the glint where the small note overlaps the dark dock's highlights. */
+:root[data-theme="dark"] .art:not(.art-trigger) { --glint: var(--edge) }
+@media (prefers-color-scheme: dark) {
+  :root:is([data-theme="system"], :not([data-theme])) .art:not(.art-trigger) { --glint: var(--edge) }
 }
 .art-trigger, .hero-art {
   --art-radius: 13px;
@@ -541,7 +628,6 @@ footer section, .now > div { min-width: 0 }
   height: 100%;
   object-fit: cover;
 }
-.cover-media:has(> svg) { background: var(--row-fill), var(--bg) }
 :is(.art-trigger, .hero-art)::before,
 :is(.art-trigger, .hero-art)::after {
   inset: calc(-1 * var(--frame-outset));
@@ -661,14 +747,14 @@ aside span { max-height: 25vh; overflow: auto; -webkit-user-select: text; user-s
   opacity: 0;
   visibility: hidden;
   pointer-events: none;
-  transition: opacity var(--immersive-duration) ease-in-out, visibility 0s linear var(--immersive-duration);
+  transition: opacity var(--immersive-duration) ease-out, visibility 0s linear var(--immersive-duration);
 }
 .immersive:focus { outline: none }
 .immersive[data-state="open"] {
   opacity: 1;
   visibility: visible;
   pointer-events: auto;
-  transition-delay: 0s;
+  transition: opacity var(--immersive-duration) ease-in-out, visibility 0s linear 0s;
 }
 .immersive-wash {
   position: absolute;
@@ -693,10 +779,17 @@ aside span { max-height: 25vh; overflow: auto; -webkit-user-select: text; user-s
   height: 100%;
   padding: clamp(24px, 4vh, 42px) var(--pad) clamp(20px, 3.6vh, 34px);
   gap: clamp(16px, 3vh, 26px);
-  transform: translateY(min(1.5vh, 14px)) scale(.965);
-  transition: transform var(--immersive-duration) ease-in-out;
+  transition: transform var(--immersive-duration) ease-out;
 }
-.immersive[data-state="open"] .immersive-content { transform: none }
+/* Only entering scales the content. Scaling on exit would move both columns. */
+@keyframes immersive-enter {
+  from { transform: translateY(min(1.5vh, 14px)) scale(.965) }
+}
+.immersive[data-state="open"] .immersive-content {
+  transform: none;
+  transition-timing-function: ease-in-out;
+  animation: immersive-enter var(--immersive-duration) ease-in-out;
+}
 body:has(aside[data-immersive="true"]) .immersive-content {
   --hero-size: min(57vh, 100vh - 272px, 78vw, 460px);
   --slot-size: min(46vh, 100vh - 278px, 36vw, 350px);
@@ -713,7 +806,7 @@ body:has(aside[data-immersive="true"]) .immersive-content {
   flex: none;
   width: var(--hero-size);
   height: var(--hero-size);
-  transition: transform 360ms ease-in-out;
+  transition: none;
 }
 .hero-art[data-playing="false"] {
   --play-scale: .93;
@@ -759,9 +852,11 @@ body:has(aside[data-immersive="true"]) .immersive-content {
   transition: transform 360ms ease-in-out, width 340ms ease-in-out, height 340ms ease-in-out;
 }
 .immersive[data-resizable="true"] .immersive-player { transition: width 340ms ease-in-out }
-.immersive[data-stage="expanded"] .immersive-player {
+.immersive[data-layout="expanded"] .immersive-player {
   width: var(--expanded-width);
   max-width: 100%;
+}
+.immersive[data-resizable="true"][data-layout="expanded"] .immersive-player {
   transition: width 420ms ease-in-out;
 }
 .immersive-stage {
@@ -783,19 +878,21 @@ body:has(aside[data-immersive="true"]) .immersive-content {
   --cover-shift: calc((var(--slot-size) - 100cqi) / 2);
   transform: translateX(var(--cover-shift));
 }
-.immersive[data-lyrics="true"] .hero-slot { transition: transform 340ms ease-in-out }
-.immersive[data-stage="expanded"] .hero-slot { --cover-shift: 0px; transition-duration: 420ms }
-.immersive[data-stage="expanded"] .lyrics-panel {
-  opacity: 1;
-  transform: none;
-  pointer-events: auto;
+.immersive[data-layout="expanded"] .hero-slot { --cover-shift: 0px }
+.immersive[data-layout="expanded"] .lyrics-panel { opacity: 1; transform: none }
+.immersive[data-state="open"][data-layout="expanded"] .lyrics-panel { pointer-events: auto }
+.immersive[data-resizable="true"][data-lyrics="true"] .hero-slot { transition: transform 340ms ease-in-out }
+.immersive[data-resizable="true"][data-layout="expanded"] .hero-slot { transition-duration: 420ms }
+.immersive[data-resizable="true"] .lyrics-panel {
+  transition: opacity 240ms ease-in-out, transform 240ms ease-in-out;
+}
+.immersive[data-resizable="true"][data-layout="expanded"] .lyrics-panel {
   transition: opacity 360ms ease-in-out 60ms, transform 360ms ease-in-out 60ms;
 }
 .lyrics-panel {
   opacity: 0;
   transform: translateX(-20px) scale(.985);
   pointer-events: none;
-  transition: opacity 240ms ease-in-out, transform 240ms ease-in-out;
   grid-area: 1 / 1;
   position: relative;
   height: min(100%, calc(var(--slot-size) + 40px));
@@ -867,6 +964,7 @@ button.lyric-line:enabled:active { background: var(--control) }
 
 @media (max-width: 790px) {
   header { gap: 7px }
+  .search { flex-basis: 184px; padding-left: 10px }
   .choose { padding: 0 12px }
   .columns { --col-start: 4px; --col-end: 12px; gap: 12px }
   footer { grid-template-columns: minmax(0, 1.28fr) 292px minmax(112px, .72fr); gap: 8px }
@@ -904,6 +1002,8 @@ button.lyric-line:enabled:active { background: var(--control) }
   body:has(aside[data-immersive="true"]) .immersive-player { gap: 5px; line-height: 1.25 }
 }
 @media (prefers-reduced-transparency: reduce) {
+  .search, .search:focus-within { background: var(--bg); border: 1px solid var(--rail); box-shadow: none }
+  .art:not(.art-trigger) { background: var(--row-solid); border: 1px solid var(--rail); box-shadow: none }
   .ambient, .immersive-wash { display: none }
   .glass-surface, aside.glass-surface, .immersive-controls .glass-control,
   .row.active, .headings[data-scrolled="true"], :is(.art-trigger, .hero-art)::before {
@@ -915,17 +1015,17 @@ button.lyric-line:enabled:active { background: var(--control) }
   }
   .glass-surface::before, .row.active::before, .immersive-controls .glass-control::before,
   :is(.art-trigger, .hero-art)::after { display: none }
-  .row.active, .cover-media:has(> svg) { background: var(--row-solid) }
+  .row.active { background: var(--row-solid) }
   .immersive-controls .glass-control:enabled:hover { background: var(--row-solid) }
 }
 @media (prefers-reduced-motion: reduce) {
   :root { --immersive-duration: 160ms }
-  .immersive[data-stage] :is(.hero-slot, .hero-art, .lyrics-panel, .immersive-player) { transition: none }
-  .immersive[data-stage] .lyrics-panel { transform: none }
-  /* Preserve the expanded layout throughout the opacity-only exit. */
-  .immersive[data-lyrics="true"] .hero-slot { --cover-shift: 0px }
-  .immersive[data-lyrics="true"] .lyrics-panel { opacity: 1 }
-  .immersive[data-lyrics="true"] .immersive-player { width: var(--expanded-width); max-width: 100% }
+  .immersive[data-state="open"] .immersive-content { animation: none }
+  .immersive[data-layout][data-resizable] :is(.hero-slot, .hero-art, .lyrics-panel, .immersive-player) {
+    transition: none;
+  }
+  .immersive[data-layout] .lyrics-panel, .immersive[data-layout] .hero-slot { transform: none }
+  .immersive[data-layout="centered"] .hero-slot { grid-column: 1 / -1 }
   button.lyric-line[data-state="active"] .lyric-text {
     background-image: linear-gradient(90deg, var(--lyric-sung-1), var(--lyric-sung-2) 60%, var(--lyric-sung-3));
   }
@@ -939,7 +1039,7 @@ button.lyric-line:enabled:active { background: var(--control) }
   .refresh[aria-busy="true"] svg, .equalizer i { animation: none }
   .equalizer i:first-child { height: 60% }
   .equalizer i:last-child { height: 75% }
-  .glass-surface, .ambient i, .edge, button { transition: none }
+  .glass-surface, .ambient i, .edge, button, .search, .search > svg { transition: none }
   button:where(:not(.art-trigger, .hero-art, .lyric-line)):enabled:active { transform: none; box-shadow: inset 0 2px 5px var(--shade) }
   input::-webkit-slider-thumb { transition: none }
 }

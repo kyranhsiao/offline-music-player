@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "MusicPlay",
+  "productName": "MusicPlayer",
   "version": "0.1.0",
-  "identifier": "com.kyran.musicplay",
+  "identifier": "com.kyran.musicplayer",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
@@ -11,7 +11,7 @@
   },
   "app": {
     "windows": [
-      { "label": "main", "title": "MusicPlay", "width": 960, "height": 640, "minWidth": 720, "minHeight": 460 }
+      { "label": "main", "title": "MusicPlayer", "width": 960, "height": 640, "minWidth": 720, "minHeight": 460 }
     ],
     "security": {
       "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; style-src 'self' 'unsafe-inline'; img-src 'self' data:"

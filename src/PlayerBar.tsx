@@ -4,6 +4,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { ImmersiveView } from './ImmersiveView'
 import { Icon } from './Icon'
+import defaultCover from './assets/default-cover.jpg'
 import {
   desktopOnly, formatError, formatTime, isTauri, modes,
   type ImmersiveStage, type Playback, type Position, type Send, type Track, type TrackLyrics,
@@ -40,12 +41,11 @@ type Props = {
   reduced: boolean
   onOpenImmersive: () => void
   onCloseImmersive: () => void
-  onCollapsed: () => void
 }
 
 export function PlayerBar({
   state, onPlayback, track, artwork, lyrics, send, report, disabled, stage, reduced,
-  onOpenImmersive, onCloseImmersive, onCollapsed,
+  onOpenImmersive, onCloseImmersive,
 }: Props) {
   const trigger = useRef<HTMLButtonElement>(null)
   const [tick, setTick] = useState<Position>(state)
@@ -55,8 +55,8 @@ export function PlayerBar({
   const dragTarget = useRef<number | null>(null)
   const seekRequest = useRef(0)
   const position = tick.playback_id === state.playback_id && tick.seq > state.seq ? tick : state
-  const duration = position.duration_ms
-  const elapsed = preview ?? position.position_ms
+  const duration = track ? position.duration_ms : null
+  const elapsed = track ? (preview ?? position.position_ms) : 0
 
   useEffect(() => {
     if (!isTauri) return
@@ -151,7 +151,7 @@ export function PlayerBar({
         {track ? <button type="button" ref={trigger} className="art art-trigger"
           aria-label="进入沉浸模式" title="进入沉浸模式" aria-expanded={stage !== 'closed'} onClick={onOpenImmersive}>
           <span className="cover-media">
-            {artwork ? <img key={track.id} src={artwork} alt="" draggable={false}/> : <Icon name="wave" size={24}/>}
+            <img key={artwork ? track.id : 'default'} src={artwork ?? defaultCover} alt="" draggable={false}/>
           </span>
         </button> : <span className="art"><Icon name="music" size={24}/></span>}
         <div>
@@ -182,7 +182,7 @@ export function PlayerBar({
           onLostPointerCapture={() => setVolume(null)} onBlur={() => setVolume(null)}/>
       </section>
     </footer>
-    {createPortal(<ImmersiveDialog stage={stage} reduced={reduced} onClose={onCloseImmersive} onCollapsed={onCollapsed} trigger={trigger}
+    {createPortal(<ImmersiveDialog stage={stage} reduced={reduced} onClose={onCloseImmersive} trigger={trigger}
       track={track} details={details} artwork={artwork} playing={state.playing}
       lyrics={lyrics} elapsed={elapsed} duration={duration} previewing={preview !== null} onSeek={seek}
       timeline={timeline} controls={controls}/>, document.body)}

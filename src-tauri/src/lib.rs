@@ -32,7 +32,7 @@ async fn pick_directory(app: AppHandle) -> Result<Option<String>, String> {
         .flatten()
         .map(|p| {
             p.into_path()
-                .map(|path| path.to_string_lossy().into_owned())
+                .map(|path| config::clean_accessible_dir(&path.to_string_lossy()))
                 .map_err(|e| format!("无法读取所选目录：{e}"))
         })
         .transpose()
@@ -165,5 +165,5 @@ pub fn run() {
             set_muted
         ])
         .run(tauri::generate_context!())
-        .expect("could not start MusicPlay");
+        .expect("could not start MusicPlayer");
 }

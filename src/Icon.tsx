@@ -4,6 +4,7 @@ const paths = {
   themeAuto: <><circle cx="12" cy="12" r="9"/><path fill="currentColor" stroke="none" d="M12 3a9 9 0 0 1 0 18Z"/></>,
   folder: <path d="M3 7V5a1 1 0 0 1 1-1h5l2 2h8a1 1 0 0 1 1 1v2M3 7v11a1 1 0 0 0 1 1h15a1 1 0 0 0 1-.8L22 10H6l-2 8" />,
   refresh: <path d="M20 10a8 8 0 0 0-14-3L4 10m0-6v6h6m-6 4a8 8 0 0 0 14 3l2-3m0 6v-6h-6" />,
+  search: <><circle cx="11" cy="11" r="7"/><path d="m20 20-3.8-3.8"/></>,
   close: <path d="m6 6 12 12M18 6 6 18" />,
   play: <path fill="currentColor" d="M7 4.5v15L19.5 12z" />,
   pause: <path strokeWidth="4" d="M8.5 5.5v13m7-13v13" />,
@@ -15,7 +16,7 @@ const paths = {
   shuffle: <path d="M3 6h2c5 0 8 12 13 12h3m-3-3 3 3-3 3M3 18h2c2 0 3.5-2 4.5-3.5m5-6C16 6.5 17 6 18 6h3m-3-3 3 3-3 3" />,
   volume: <path d="M3 9h4l5-4v14l-5-4H3zM16 9a4.5 4.5 0 0 1 0 6m3-9a9 9 0 0 1 0 12" />,
   mute: <path d="M3 9h4l5-4v14l-5-4H3zM16 10l5 5m0-5-5 5" />,
-  wave: <path strokeWidth="2.4" d="M3 10v4m4.5-8v12M12 3v18m4.5-15v12m4.5-8v4" />,
+  wave: <path d="M2 12c1.3 0 2 2.8 3.3 2.8 1.5 0 2.2-10 3.9-10 1.6 0 4 14.4 5.6 14.4 1.7 0 2.4-10 3.9-10 1.3 0 2 2.8 3.3 2.8" />,
   music: <><path d="M9 18V5l12-2v13M9 9l12-2"/><ellipse cx="6" cy="18" rx="3" ry="2.6"/><ellipse cx="18" cy="16" rx="3" ry="2.6"/></>,
   alert: <><circle cx="12" cy="12" r="9"/><path d="M12 7v6m0 3v.2"/></>,
 }

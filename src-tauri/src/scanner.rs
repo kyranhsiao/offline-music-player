@@ -219,7 +219,7 @@ pub fn scan(
     }
     emit(ScanEvent::Started {
         scan_id,
-        directory: root.to_string_lossy().into_owned(),
+        directory: crate::config::clean_accessible_dir(&root.to_string_lossy()),
         tracks: tracks.clone(),
     })?;
     let next = AtomicUsize::new(0);

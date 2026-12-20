@@ -29,12 +29,12 @@ jobs:
         run: |
           mkdir -p dist-portable
           ditto -c -k --sequesterRsrc --keepParent \
-            "src-tauri/target/universal-apple-darwin/release/bundle/macos/MusicPlay.app" \
-            "dist-portable/MusicPlay-macOS-universal.zip"
+            "src-tauri/target/universal-apple-darwin/release/bundle/macos/MusicPlayer.app" \
+            "dist-portable/MusicPlayer-macOS-universal.zip"
       - uses: actions/upload-artifact@v4
         with:
-          name: MusicPlay-macOS-universal
-          path: dist-portable/MusicPlay-macOS-universal.zip
+          name: MusicPlayer-macOS-universal
+          path: dist-portable/MusicPlayer-macOS-universal.zip
           if-no-files-found: error
 
   windows:
@@ -57,12 +57,12 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path dist-portable -Force | Out-Null
-          Copy-Item src-tauri/target/release/musicplay.exe dist-portable/MusicPlay.exe
-          Compress-Archive -Path dist-portable/MusicPlay.exe -DestinationPath dist-portable/MusicPlay-Windows-x64.zip -Force
+          Copy-Item src-tauri/target/release/musicplayer.exe dist-portable/MusicPlayer.exe
+          Compress-Archive -Path dist-portable/MusicPlayer.exe -DestinationPath dist-portable/MusicPlayer-Windows-x64.zip -Force
       - uses: actions/upload-artifact@v4
         with:
-          name: MusicPlay-Windows-x64
-          path: dist-portable/MusicPlay-Windows-x64.zip
+          name: MusicPlayer-Windows-x64
+          path: dist-portable/MusicPlayer-Windows-x64.zip
           if-no-files-found: error
 
   release:

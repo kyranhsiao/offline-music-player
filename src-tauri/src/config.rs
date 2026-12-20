@@ -87,7 +87,7 @@ impl Storage {
         config.last_directory = config
             .last_directory_relative
             .is_none()
-            .then(|| directory.to_owned());
+            .then(|| clean_accessible_dir(directory));
     }
 
     pub fn resolve_last_directory(&self, config: &Config) -> Option<String> {
@@ -96,8 +96,35 @@ impl Storage {
             _ => config.last_directory.clone()?,
         };
         let dir = Path::new(&path);
-        (dir.is_absolute() && dir.is_dir()).then_some(path)
+        (dir.is_absolute() && dir.is_dir()).then(|| clean_accessible_dir(&path))
     }
+}
+
+// Only drive and UNC paths have a regular Win32 spelling.
+pub(crate) fn clean_windows_path(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix(r"\\?\") {
+        if rest
+            .get(..4)
+            .is_some_and(|s| s.eq_ignore_ascii_case(r"UNC\"))
+        {
+            return format!(r"\\{}", &rest[4..]);
+        }
+        if matches!(rest.as_bytes(), [letter, b':', b'\\' | b'/', ..] | [letter, b':'] if letter.is_ascii_alphabetic())
+        {
+            return rest.to_owned();
+        }
+    }
+    path.to_owned()
+}
+
+pub(crate) fn clean_accessible_dir(path: &str) -> String {
+    let clean = clean_windows_path(path);
+    // Refresh must still work when the directory needs extended-length syntax.
+    #[cfg(windows)]
+    if clean != path && !Path::new(&clean).is_dir() {
+        return path.to_owned();
+    }
+    clean
 }
 
 fn writable(dir: &Path) -> bool {
@@ -108,7 +135,7 @@ fn writable(dir: &Path) -> bool {
     if config.exists() {
         return fs::OpenOptions::new().write(true).open(config).is_ok();
     }
-    let probe = dir.join(format!(".musicplay-{:016x}.tmp", rand::random::<u64>()));
+    let probe = dir.join(format!(".musicplayer-{:016x}.tmp", rand::random::<u64>()));
     match fs::File::create_new(&probe) {
         Ok(file) => {
             drop(file);
@@ -248,26 +275,93 @@ mod tests {
     }
 
     #[test]
+    fn cleans_only_verbatim_drive_and_unc_paths() {
+        for (path, expected) in [
+            (
+                r"\\?\E:\个人文档\桌面文件\test_music",
+                r"E:\个人文档\桌面文件\test_music",
+            ),
+            (r"\\?\e:\Music", r"e:\Music"),
+            (r"\\?\D:/Music", "D:/Music"),
+            (r"\\?\E:", "E:"),
+            (r"\\?\UNC\nas\Share\音乐", r"\\nas\Share\音乐"),
+            (r"\\?\unc\nas\Share", r"\\nas\Share"),
+        ] {
+            assert_eq!(clean_windows_path(path), expected);
+        }
+        for path in [
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\Music",
+            r"\\?\GLOBALROOT\Device\Music",
+            r"\\?\设备\音乐",
+            r"\\?\C:relative",
+            r"E:\Music",
+            "/Users/me/Music",
+        ] {
+            assert_eq!(clean_windows_path(path), path);
+        }
+    }
+
+    // Synthetic Windows directories need no filesystem access on other hosts.
+    #[cfg(not(windows))]
+    #[test]
+    fn stores_clean_drive_and_unc_directories() {
+        let storage = Storage::resolve(None, "host".into());
+        let mut config = Config::default();
+        for (path, expected) in [
+            (r"\\?\C:\Users\Me\Music", r"C:\Users\Me\Music"),
+            (r"\\?\UNC\nas\Share\Music", r"\\nas\Share\Music"),
+        ] {
+            storage.set_last_directory(&mut config, path);
+            assert_eq!(config.last_directory.as_deref(), Some(expected));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cleans_accessible_directories_and_preserves_inaccessible_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let raw = root.to_str().unwrap();
+        let storage = Storage::resolve(None, tmp.path().into());
+        let mut config = Config {
+            last_directory: Some(raw.into()),
+            ..Config::default()
+        };
+        let clean = clean_windows_path(raw);
+        assert_eq!(
+            storage.resolve_last_directory(&config).as_ref(),
+            Some(&clean)
+        );
+        storage.set_last_directory(&mut config, raw);
+        assert_eq!(config.last_directory.as_ref(), Some(&clean));
+        let missing = root.join("missing");
+        let path = missing.to_str().unwrap();
+        storage.set_last_directory(&mut config, path);
+        assert_eq!(config.last_directory.as_deref(), Some(path));
+    }
+
+    #[test]
     fn mac_bundle_uses_data_beside_the_app() {
-        let storage = resolve("/Volumes/MyDisk/MusicPlay/MusicPlay.app/Contents/MacOS/musicplay");
+        let storage =
+            resolve("/Volumes/MyDisk/MusicPlayer/MusicPlayer.app/Contents/MacOS/musicplayer");
         assert_eq!(
             storage.portable_root.as_deref(),
-            Some(Path::new("/Volumes/MyDisk/MusicPlay"))
+            Some(Path::new("/Volumes/MyDisk/MusicPlayer"))
         );
         assert_eq!(
             storage.config_dir,
-            Path::new("/Volumes/MyDisk/MusicPlay/data")
+            Path::new("/Volumes/MyDisk/MusicPlayer/data")
         );
     }
 
     #[test]
     fn windows_uses_executable_parent() {
-        let storage = resolve(r"E:\MusicPlay\MusicPlay.exe");
-        let root = Path::new(r"E:\MusicPlay");
+        let storage = resolve(r"E:\MusicPlayer\MusicPlayer.exe");
+        let root = Path::new(r"E:\MusicPlayer");
         assert_eq!(storage.portable_root.as_deref(), Some(root));
         assert_eq!(storage.config_dir, root.join("data"));
         assert_eq!(
-            resolve(r"E:\MusicPlay.exe").portable_root,
+            resolve(r"E:\MusicPlayer.exe").portable_root,
             Some(PathBuf::from(r"E:\"))
         );
     }
@@ -276,23 +370,25 @@ mod tests {
     fn skips_protected_locations_and_debug_builds_before_probing() {
         for (exe, debug) in [
             (None, false),
-            (Some("/Users/me/target/release/musicplay"), false),
+            (Some("/Users/me/target/release/musicplayer"), false),
             (
-                Some("/Applications/MusicPlay.app/Contents/MacOS/musicplay"),
+                Some("/Applications/MusicPlayer.app/Contents/MacOS/musicplayer"),
                 false,
             ),
             (
-                Some("/System/Applications/MusicPlay.app/Contents/MacOS/musicplay"),
+                Some("/System/Applications/MusicPlayer.app/Contents/MacOS/musicplayer"),
                 false,
             ),
             (
-                Some("/private/var/x/AppTranslocation/id/d/MusicPlay.app/Contents/MacOS/musicplay"),
+                Some(
+                    "/private/var/x/AppTranslocation/id/d/MusicPlayer.app/Contents/MacOS/musicplayer",
+                ),
                 false,
             ),
-            (Some(r"C:\PROGRAM files\MusicPlay\MusicPlay.exe"), false),
-            (Some(r"\\?\C:\Program Files (x86)\MusicPlay.exe"), false),
-            (Some(r"C:\windows\System32\MusicPlay.exe"), false),
-            (Some(r"E:\target\debug\musicplay.exe"), true),
+            (Some(r"C:\PROGRAM files\MusicPlayer\MusicPlayer.exe"), false),
+            (Some(r"\\?\C:\Program Files (x86)\MusicPlayer.exe"), false),
+            (Some(r"C:\windows\System32\MusicPlayer.exe"), false),
+            (Some(r"E:\target\debug\musicplayer.exe"), true),
             (Some("/Volumes/USB/App.app/Contents/MacOS/app"), true),
         ] {
             let storage = Storage::resolve_with(exe.map(Path::new), "host".into(), debug, |_| {
@@ -307,12 +403,12 @@ mod tests {
     fn read_only_drive_falls_back_to_host() {
         let storage = Storage::resolve_with(
             Some(Path::new(
-                "/Volumes/USB/MusicPlay/App.app/Contents/MacOS/app",
+                "/Volumes/USB/MusicPlayer/App.app/Contents/MacOS/app",
             )),
             "host".into(),
             false,
             |dir| {
-                assert_eq!(dir, Path::new("/Volumes/USB/MusicPlay/data"));
+                assert_eq!(dir, Path::new("/Volumes/USB/MusicPlayer/data"));
                 false
             },
         );
@@ -336,19 +432,19 @@ mod tests {
     #[test]
     fn sibling_music_moves_between_macs_and_windows() {
         for (root, directory) in [
-            ("/Volumes/Disk/MusicPlay", "/Volumes/Disk/音乐/无损"),
-            (r"E:\MusicPlay", r"E:\音乐\无损"),
-            (r"E:\MusicPlay", r"\\?\e:\音乐\无损"),
-            (r"\\?\E:\MusicPlay", "e:/音乐/无损"),
+            ("/Volumes/Disk/MusicPlayer", "/Volumes/Disk/音乐/无损"),
+            (r"E:\MusicPlayer", r"E:\音乐\无损"),
+            (r"E:\MusicPlayer", r"\\?\e:\音乐\无损"),
+            (r"\\?\E:\MusicPlayer", "e:/音乐/无损"),
         ] {
             let rel = relative_path(root, directory).unwrap();
             assert_eq!(rel, "../音乐/无损");
             assert_eq!(
-                resolve_relative(r"F:\MusicPlay", &rel).as_deref(),
+                resolve_relative(r"F:\MusicPlayer", &rel).as_deref(),
                 Some(r"F:\音乐\无损")
             );
             assert_eq!(
-                resolve_relative("/Volumes/New/MusicPlay", &rel).as_deref(),
+                resolve_relative("/Volumes/New/MusicPlayer", &rel).as_deref(),
                 Some("/Volumes/New/音乐/无损")
             );
         }
@@ -358,47 +454,47 @@ mod tests {
     fn normalizes_shared_ancestors_and_clamps_to_volume() {
         assert_eq!(
             relative_path(
-                "/Volumes/Disk/Apps/MusicPlay",
+                "/Volumes/Disk/Apps/MusicPlayer",
                 "/Volumes/Disk/Downloads/fish/wav"
             )
             .as_deref(),
             Some("../../Downloads/fish/wav")
         );
         assert_eq!(
-            relative_path(r"E:\Apps\MusicPlay", r"e:\apps\Music\.\live\..\wav").as_deref(),
+            relative_path(r"E:\Apps\MusicPlayer", r"e:\apps\Music\.\live\..\wav").as_deref(),
             Some("../Music/wav")
         );
         assert_eq!(
-            resolve_relative("/Volumes/USB/MusicPlay", ".//../../../音乐").as_deref(),
+            resolve_relative("/Volumes/USB/MusicPlayer", ".//../../../音乐").as_deref(),
             Some("/Volumes/USB/音乐")
         );
         assert_eq!(
-            resolve_relative(r"G:\MusicPlay", "./../..//Downloads/fish/wav").as_deref(),
+            resolve_relative(r"G:\MusicPlayer", "./../..//Downloads/fish/wav").as_deref(),
             Some(r"G:\Downloads\fish\wav")
         );
-        assert_eq!(resolve_relative(r"G:\MusicPlay", r"../C:\Users"), None);
-        assert_eq!(resolve_relative(r"G:\MusicPlay", r"..\..\Music"), None);
+        assert_eq!(resolve_relative(r"G:\MusicPlayer", r"../C:\Users"), None);
+        assert_eq!(resolve_relative(r"G:\MusicPlayer", r"..\..\Music"), None);
     }
 
     #[test]
     fn local_portable_folder_only_relativizes_descendants() {
-        let root = "/Users/me/MusicPlay";
+        let root = "/Users/me/MusicPlayer";
         assert_eq!(relative_path(root, root).as_deref(), Some("."));
         assert_eq!(
-            relative_path(root, "/Users/me/MusicPlay/Music").as_deref(),
+            relative_path(root, "/Users/me/MusicPlayer/Music").as_deref(),
             Some("Music")
         );
-        assert_eq!(relative_path(root, "/Users/me/MusicPlayer"), None);
+        assert_eq!(relative_path(root, "/Users/me/MusicPlayer2"), None);
         assert_eq!(relative_path(root, "/Users/me/Music"), None);
     }
 
     #[test]
     fn different_volumes_store_absolute_paths() {
         for (root, directory) in [
-            ("/Volumes/USB/MusicPlay", "/Volumes/USB2/音乐"),
-            ("/Volumes/USB/MusicPlay", "/Users/me/Music"),
-            (r"E:\MusicPlay", r"C:\Users\Me\Music"),
-            (r"E:\MusicPlay", "/Volumes/USB/音乐"),
+            ("/Volumes/USB/MusicPlayer", "/Volumes/USB2/音乐"),
+            ("/Volumes/USB/MusicPlayer", "/Users/me/Music"),
+            (r"E:\MusicPlayer", r"C:\Users\Me\Music"),
+            (r"E:\MusicPlayer", "/Volumes/USB/音乐"),
         ] {
             let storage = Storage {
                 config_dir: "unused".into(),
@@ -416,7 +512,7 @@ mod tests {
     #[test]
     fn portable_theme_and_directory_survive_a_move_and_independent_updates() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("MusicPlay");
+        let root = tmp.path().join("MusicPlayer");
         let music = root.join("音乐");
         fs::create_dir_all(&music).unwrap();
         let mut storage = Storage {
