@@ -1,23 +1,25 @@
 use crate::models::{LyricLine, TrackLyrics};
 use lofty::{
     ape::ApeTag,
-    config::ParseOptions,
+    file::TaggedFile,
     id3::v2::{Frame, Id3v2Tag},
     mp4::{AtomData, AtomIdent, Ilst},
     ogg::tag::VorbisComments,
     prelude::*,
-    probe::Probe,
     tag::{Tag, TagType},
 };
-use std::{collections::HashSet, path::Path};
+use std::collections::HashSet;
+#[cfg(test)]
+use std::path::Path;
 
 const MAX_BYTES: usize = 512 * 1024;
 
-pub(crate) fn lyrics(path: &Path) -> Option<TrackLyrics> {
-    let options = ParseOptions::new()
-        .read_cover_art(false)
-        .read_properties(false);
-    let file = Probe::open(path).ok()?.options(options).read().ok()?;
+#[cfg(test)]
+fn lyrics(path: &Path) -> Option<TrackLyrics> {
+    crate::scanner::track_extras(path).ok()?.lyrics
+}
+
+pub(crate) fn from_file(file: &TaggedFile) -> Option<TrackLyrics> {
     let primary = file.primary_tag();
     let mut fallback = None;
     for tag in primary.into_iter().chain(

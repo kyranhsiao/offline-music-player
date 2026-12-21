@@ -1,13 +1,20 @@
-use crate::models::{ScanEvent, Track, TrackMetaPatch};
-use lofty::{config::ParseOptions, picture::PictureType, prelude::*, probe::Probe};
+use crate::{
+    errors::{ClassifiedError, ErrorStep},
+    models::{ScanEvent, Track, TrackExtras, TrackMetaPatch},
+    scheduler::{IoScheduler, Work, volume_key},
+};
+use lofty::{
+    config::ParseOptions, file::TaggedFile, picture::PictureType, prelude::*, probe::Probe,
+};
+#[cfg(test)]
+use std::sync::atomic::Ordering::Relaxed;
 use std::{
     cmp::Ordering,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
-        mpsc,
+        Arc,
+        atomic::{AtomicU64, Ordering::Acquire},
     },
-    thread,
     time::{Duration, Instant},
 };
 use walkdir::{DirEntry, WalkDir};
@@ -63,40 +70,101 @@ fn natural(a: &str, b: &str) -> Ordering {
     a.len().cmp(&b.len())
 }
 
-fn enumerate(root: &Path, canceled: impl Fn() -> bool) -> Result<Vec<Track>, String> {
-    if !root.is_dir() {
-        return Err("目录不存在或无法访问，请重新选择。".into());
+fn io_failure(
+    error: &(dyn std::error::Error + 'static),
+    step: ErrorStep,
+) -> Option<ClassifiedError> {
+    let mut cause = Some(error);
+    while let Some(err) = cause {
+        if let Some(io) = err.downcast_ref::<std::io::Error>() {
+            let owned = io
+                .raw_os_error()
+                .map(std::io::Error::from_raw_os_error)
+                .unwrap_or_else(|| io.kind().into());
+            return Some(ClassifiedError::io(owned, step));
+        }
+        cause = err.source();
     }
-    let mut entries = Vec::new();
-    for entry in WalkDir::new(root)
-        .follow_links(false)
-        .into_iter()
-        .filter_entry(include)
-    {
-        if canceled() {
-            return Ok(Vec::new());
+    None
+}
+
+fn scan_io(err: std::io::Error) -> ClassifiedError {
+    let mut e = ClassifiedError::io(err, ErrorStep::Scan);
+    if !e.explicit_disconnect {
+        e.message = "无法读取目录，请检查连接和访问权限。".into();
+    }
+    e
+}
+
+struct Enumeration {
+    root: PathBuf,
+    walk: walkdir::IntoIter,
+    entries: Vec<(String, Track)>,
+}
+impl Enumeration {
+    fn new(root: &Path) -> Result<Self, ClassifiedError> {
+        let root = root.canonicalize().map_err(scan_io)?;
+        if !root.metadata().map_err(scan_io)?.is_dir() {
+            return Err(scan_io(std::io::ErrorKind::NotADirectory.into()));
         }
-        let entry = match entry {
-            Ok(e) => e,
-            Err(e) if e.depth() == 0 => return Err(format!("无法读取目录：{e}")),
-            Err(_) => continue,
+        let walk = WalkDir::new(&root).follow_links(false).into_iter();
+        Ok(Self {
+            root,
+            walk,
+            entries: Vec::new(),
+        })
+    }
+    fn advance(&mut self) -> Result<bool, ClassifiedError> {
+        let Some(item) = self.walk.next() else {
+            return Ok(false);
         };
-        if !entry.file_type().is_file() {
-            continue;
-        }
+        let entry = match item {
+            Ok(e) if !include(&e) => {
+                if e.file_type().is_dir() {
+                    self.walk.skip_current_dir();
+                }
+                return Ok(true);
+            }
+            Ok(e) if e.file_type().is_file() => e,
+            Err(e) => {
+                let root = e.depth() == 0;
+                if let Some(err) = e.into_io_error() {
+                    let error = scan_io(err);
+                    if root || error.explicit_disconnect {
+                        return Err(error);
+                    }
+                }
+                return Ok(true);
+            }
+            _ => return Ok(true),
+        };
+        let size = match entry.metadata() {
+            Ok(meta) => Some(meta.len()),
+            Err(err) => {
+                if let Some(io) = err.into_io_error() {
+                    let error = scan_io(io);
+                    if error.explicit_disconnect {
+                        return Err(error);
+                    }
+                }
+                None
+            }
+        };
+        let root = &self.root;
         let path = entry.path();
         let Some(id) = path.to_str() else {
-            continue;
+            return Ok(true);
         };
         let relative_path = path
             .strip_prefix(root)
             .unwrap_or(path)
             .to_string_lossy()
             .into_owned();
-        entries.push((
+        self.entries.push((
             relative_path.to_lowercase(),
             Track {
                 id: id.into(),
+                file_size: size,
                 file_name: entry.file_name().to_string_lossy().into_owned(),
                 relative_path,
                 title: path
@@ -111,14 +179,25 @@ fn enumerate(root: &Path, canceled: impl Fn() -> bool) -> Result<Vec<Track>, Str
                 unplayable: false,
             },
         ));
+        Ok(true)
     }
-    entries.sort_unstable_by(|(a, x), (b, y)| {
-        natural(a, b).then_with(|| x.relative_path.cmp(&y.relative_path))
-    });
-    Ok(entries.into_iter().map(|(_, track)| track).collect())
+    fn finish(self) -> Vec<Track> {
+        let mut entries = self.entries;
+        entries.sort_unstable_by(|(a, x), (b, y)| {
+            natural(a, b).then_with(|| x.relative_path.cmp(&y.relative_path))
+        });
+        entries.into_iter().map(|(_, track)| track).collect()
+    }
 }
 
-pub(crate) fn metadata(track: &Track) -> TrackMetaPatch {
+#[cfg(test)]
+fn enumerate(root: &Path, canceled: impl Fn() -> bool) -> Result<Vec<Track>, ClassifiedError> {
+    let mut walk = Enumeration::new(root)?;
+    while !canceled() && walk.advance()? {}
+    Ok(walk.finish())
+}
+
+fn metadata(track: &Track) -> Result<TrackMetaPatch, ClassifiedError> {
     let mut patch = TrackMetaPatch {
         id: track.id.clone(),
         title: track.title.clone(),
@@ -126,10 +205,18 @@ pub(crate) fn metadata(track: &Track) -> TrackMetaPatch {
         album: None,
         duration_ms: None,
     };
-    let Ok(file) = Probe::open(&track.id)
+    let file = match Probe::open(&track.id)
         .and_then(|p| p.options(ParseOptions::new().read_cover_art(false)).read())
-    else {
-        return patch;
+    {
+        Ok(file) => file,
+        Err(err) => {
+            if let Some(e) = io_failure(&err, ErrorStep::Scan)
+                && e.explicit_disconnect
+            {
+                return Err(e);
+            }
+            return Ok(patch);
+        }
     };
     let mut title = None;
     for tag in file.primary_tag().into_iter().chain(file.tags()) {
@@ -142,13 +229,29 @@ pub(crate) fn metadata(track: &Track) -> TrackMetaPatch {
     }
     let ms = file.properties().duration().as_millis() as u64;
     patch.duration_ms = (ms > 0).then_some(ms);
-    patch
+    Ok(patch)
 }
 
-pub fn artwork(path: &Path) -> Option<String> {
-    let file = Probe::open(path)
-        .and_then(|p| p.options(ParseOptions::new().read_cover_art(true)).read())
-        .ok()?;
+pub fn track_extras(path: &Path) -> Result<TrackExtras, ClassifiedError> {
+    let options = ParseOptions::new()
+        .read_cover_art(true)
+        .read_properties(false);
+    match Probe::open(path).and_then(|p| p.options(options).read()) {
+        Ok(file) => Ok(TrackExtras {
+            artwork: cover(&file),
+            lyrics: crate::lyrics::from_file(&file),
+        }),
+        Err(error) => match io_failure(&error, ErrorStep::Read) {
+            Some(e) => Err(e),
+            None => Ok(TrackExtras::default()),
+        },
+    }
+}
+#[cfg(test)]
+fn artwork(path: &Path) -> Option<String> {
+    track_extras(path).ok()?.artwork
+}
+fn cover(file: &TaggedFile) -> Option<String> {
     let mut pictures = file
         .primary_tag()
         .into_iter()
@@ -203,74 +306,150 @@ fn nonempty(v: std::borrow::Cow<'_, str>) -> Option<String> {
     (!v.is_empty()).then(|| v.into())
 }
 
+struct Scan {
+    directory: String,
+    id: u64,
+    walk: Option<Enumeration>,
+    tracks: Option<std::vec::IntoIter<Track>>,
+}
+impl Scan {
+    fn new(directory: String, id: u64) -> Self {
+        Self {
+            directory,
+            id,
+            walk: None,
+            tracks: None,
+        }
+    }
+    fn step(&mut self, stop: impl Fn() -> bool) -> Result<Option<ScanEvent>, ClassifiedError> {
+        let scan_id = self.id;
+        let start = Instant::now();
+        let slice = Duration::from_millis(60);
+        if let Some(tracks) = &mut self.tracks {
+            let mut patches = Vec::with_capacity(32);
+            while !stop() && patches.len() < 32 && start.elapsed() < slice {
+                let Some(t) = tracks.next() else {
+                    break;
+                };
+                patches.push(metadata(&t)?);
+            }
+            return Ok(if !patches.is_empty() {
+                Some(ScanEvent::MetadataBatch { scan_id, patches })
+            } else if tracks.len() == 0 {
+                Some(ScanEvent::Finished { scan_id })
+            } else {
+                None
+            });
+        }
+        if self.walk.is_none() {
+            self.walk = Some(Enumeration::new(Path::new(&self.directory))?);
+        }
+        let walk = self.walk.as_mut().unwrap();
+        while !stop() && start.elapsed() < slice {
+            if !walk.advance()? {
+                let directory = crate::config::clean_accessible_dir(&walk.root.to_string_lossy());
+                let tracks = self.walk.take().unwrap().finish();
+                self.tracks = Some(tracks.clone().into_iter());
+                return Ok(Some(ScanEvent::Started {
+                    scan_id,
+                    directory,
+                    tracks,
+                }));
+            }
+        }
+        Ok(None)
+    }
+}
+
+pub fn schedule(
+    directory: String,
+    scan_id: u64,
+    latest: Arc<AtomicU64>,
+    scheduler: &Arc<IoScheduler>,
+    emit: impl Fn(ScanEvent) + Send + 'static,
+) {
+    let volume = volume_key(Path::new(&directory));
+    if latest.load(Acquire) != scan_id {
+        return;
+    }
+    let weak = Arc::downgrade(scheduler);
+    let mut scan = Scan::new(directory, scan_id);
+    let mut terminal = Terminal {
+        scan_id,
+        emit,
+        complete: false,
+    };
+    scheduler.supersede(Work::Scan);
+    scheduler.submit(volume.clone(), Work::Scan, move || {
+        let Some(pool) = weak.upgrade() else {
+            return false;
+        };
+        let cancelled = || latest.load(Acquire) != scan_id || pool.faulted(&volume);
+        if cancelled() {
+            return false;
+        }
+        let result = scan.step(|| cancelled() || pool.low(&volume));
+        if cancelled() {
+            return false;
+        }
+        match result {
+            Ok(Some(event)) => {
+                terminal.complete = matches!(event, ScanEvent::Finished { .. });
+                (terminal.emit)(event);
+                !terminal.complete
+            }
+            Ok(None) => true,
+            Err(e) => {
+                terminal.complete = true;
+                pool.report(&volume, &e);
+                (terminal.emit)(ScanEvent::Failed {
+                    scan_id,
+                    message: e.message,
+                });
+                false
+            }
+        }
+    });
+}
+
+// Eviction or unwinding must also release a waiting scan UI.
+struct Terminal<F: Fn(ScanEvent)> {
+    scan_id: u64,
+    emit: F,
+    complete: bool,
+}
+impl<F: Fn(ScanEvent)> Drop for Terminal<F> {
+    fn drop(&mut self) {
+        if !self.complete {
+            (self.emit)(ScanEvent::Cancelled {
+                scan_id: self.scan_id,
+            });
+        }
+    }
+}
+
+#[cfg(test)]
 pub fn scan(
     directory: String,
     scan_id: u64,
     latest: &AtomicU64,
     mut emit: impl FnMut(ScanEvent) -> Result<(), String>,
 ) -> Result<(), String> {
-    let canceled = || latest.load(Relaxed) != scan_id;
-    let root = Path::new(&directory)
-        .canonicalize()
-        .map_err(|_| "目录不存在或无法访问，请重新选择。")?;
-    let tracks = enumerate(&root, canceled)?;
-    if canceled() {
-        return Ok(());
-    }
-    emit(ScanEvent::Started {
-        scan_id,
-        directory: crate::config::clean_accessible_dir(&root.to_string_lossy()),
-        tracks: tracks.clone(),
-    })?;
-    let next = AtomicUsize::new(0);
-    thread::scope(|scope| {
-        let (tx, rx) = mpsc::sync_channel(64);
-        for _ in 0..tracks.len().min(4) {
-            let (tx, tracks, next) = (tx.clone(), &tracks, &next);
-            scope.spawn(move || {
-                while !canceled() {
-                    let Some(track) = tracks.get(next.fetch_add(1, Relaxed)) else {
-                        break;
-                    };
-                    if tx.send(metadata(track)).is_err() {
-                        break;
-                    }
-                }
-            });
-        }
-        drop(tx);
-        let mut batch = Vec::with_capacity(32);
-        let mut last = Instant::now();
-        while !canceled() {
-            let done =
-                match rx.recv_timeout(Duration::from_millis(60).saturating_sub(last.elapsed())) {
-                    Ok(patch) => {
-                        batch.push(patch);
-                        false
-                    }
-                    Err(mpsc::RecvTimeoutError::Timeout) => false,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => true,
-                };
-            if done || batch.len() >= 32 || last.elapsed() >= Duration::from_millis(60) {
-                if !batch.is_empty() && !canceled() {
-                    emit(ScanEvent::MetadataBatch {
-                        scan_id,
-                        patches: std::mem::take(&mut batch),
-                    })?;
-                }
-                last = Instant::now();
-            }
+    let mut scan = Scan::new(directory, scan_id);
+    let cancelled = || latest.load(Acquire) != scan_id;
+    while !cancelled() {
+        if let Some(event) = scan.step(cancelled).map_err(|e| e.message)?
+            && !cancelled()
+        {
+            let done = matches!(event, ScanEvent::Finished { .. });
+            emit(event)?;
             if done {
                 break;
             }
         }
-        if !canceled() {
-            emit(ScanEvent::Finished { scan_id })?;
-        }
-        Ok(())
-    })
+    }
+    Ok(())
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -308,6 +487,10 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("missing.mp3");
         assert_eq!(artwork(&path), None);
+        assert_eq!(
+            track_extras(&path).unwrap_err().io_kind,
+            Some(std::io::ErrorKind::NotFound)
+        );
         fs::write(&path, b"not an audio file").unwrap();
         assert_eq!(artwork(&path), None);
     }
@@ -347,9 +530,12 @@ mod tests {
                 .pic_type(PictureType::CoverFront)
                 .build(),
         );
+        tag.insert_text(ItemKey::UnsyncLyrics, "[00:01.00]One read".into());
         tag.save_to_path(&path, WriteOptions::default()).unwrap();
+        let extras = track_extras(&path).unwrap();
+        assert_eq!(extras.lyrics.unwrap().lines[0].text, "One read");
         assert_eq!(
-            artwork(&path).as_deref(),
+            extras.artwork.as_deref(),
             Some(
                 "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
             )
@@ -385,7 +571,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["t2.flac", "T10.MP3", "demo.ogg"]
         );
-        let p = metadata(&tracks[0]);
+        let p = metadata(&tracks[0]).unwrap();
         assert_eq!(p.title, "t2");
         assert!(p.duration_ms.is_none() && p.album.is_none() && p.artist.is_none());
     }

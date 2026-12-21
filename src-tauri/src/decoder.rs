@@ -1,3 +1,7 @@
+use crate::{
+    errors::{ClassifiedError, ErrorStep},
+    models::PlaybackErrorKind::Internal,
+};
 use rodio::{ChannelCount, SampleRate, Source};
 use std::{
     fs::File,
@@ -5,8 +9,8 @@ use std::{
     mem,
     path::Path,
     sync::{
-        Arc, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, Receiver, SyncSender, TryRecvError},
     },
     thread,
@@ -19,7 +23,7 @@ use symphonia::core::{
     },
     errors::{Error, SeekErrorKind},
     formats::{FormatReader, SeekMode, SeekTo, TrackType},
-    io::{MediaSourceStream, MediaSourceStreamOptions},
+    io::{MediaSource, MediaSourceStream, MediaSourceStreamOptions},
     units::{Time, TimeBase},
 };
 
@@ -36,14 +40,58 @@ fn codecs() -> &'static CodecRegistry {
 #[derive(Debug)]
 pub enum OpenError {
     AtEnd,
-    Invalid(Error),
+    Cancelled,
+    Failed(ClassifiedError),
 }
 
 impl From<Error> for OpenError {
     fn from(error: Error) -> Self {
-        Self::Invalid(error)
+        Self::Failed(ClassifiedError::media(error, ErrorStep::Probe))
     }
 }
+
+#[derive(Debug, Default)]
+pub enum TerminationReason {
+    #[default]
+    Running,
+    Eof,
+    Error(ClassifiedError),
+    Cancelled,
+}
+
+#[derive(Default)]
+pub struct Metrics {
+    pub consumed_valid_frames: AtomicU64,
+    pub buffered_frames: AtomicU64,
+    pub callback_ticks: AtomicU64,
+    pub last_data_gen: AtomicU64,
+    pub underrunning: AtomicBool,
+    pub producer_eof: AtomicBool,
+    terminated_reason: OnceLock<TerminationReason>,
+    queued: AtomicUsize,
+    producer: OnceLock<thread::Thread>,
+    pub cancel: Arc<AtomicBool>,
+}
+
+impl Metrics {
+    pub fn reason(&self) -> &TerminationReason {
+        self.terminated_reason
+            .get()
+            .unwrap_or(&TerminationReason::Running)
+    }
+    pub fn stop(&self) {
+        self.cancel.store(true, Ordering::Release);
+        self.wake();
+    }
+    fn wake(&self) {
+        if let Some(thread) = self.producer.get() {
+            thread.unpark();
+        }
+    }
+}
+
+// Opening and packet reads for one directory share this lock exclusively on I/O threads.
+pub type IoGate = Arc<Mutex<()>>;
 
 struct Decoder {
     reader: Box<dyn FormatReader>,
@@ -58,9 +106,13 @@ struct Decoder {
     start_ms: u64,
 }
 
-struct Producer {
+pub(super) struct Producer {
     tx: SyncSender<Vec<f32>>,
-    recycle_rx: Receiver<Vec<f32>>,
+    recycle_rx: Arc<Mutex<Receiver<Vec<f32>>>>,
+    metrics: Arc<Metrics>,
+    capacity: usize,
+    width: usize,
+    step: ErrorStep,
     cancel: Arc<AtomicBool>,
     chunk_samples: usize,
     batch: Vec<f32>,
@@ -78,17 +130,49 @@ fn buffer_layout(rate: SampleRate, channels: ChannelCount) -> (usize, usize) {
     (samples, (MAX_SAMPLES / samples).clamp(4, 35))
 }
 
+impl Drop for Producer {
+    fn drop(&mut self) {
+        // The sender is still connected here, even when unwinding unexpectedly.
+        self.metrics
+            .terminated_reason
+            .get_or_init(|| TerminationReason::Error(ClassifiedError::new(Internal, self.step)));
+    }
+}
+
 impl Producer {
     fn flush(&mut self) -> bool {
-        !self.cancel.load(Ordering::Acquire)
-            && (self.batch.is_empty() || self.tx.send(mem::take(&mut self.batch)).is_ok())
+        if self.batch.is_empty() {
+            return !self.cancel.load(Ordering::Acquire);
+        }
+        while self.metrics.queued.load(Ordering::Acquire) >= self.capacity {
+            if self.cancel.load(Ordering::Acquire) {
+                return false;
+            }
+            // stop() unparks immediately. Also observe bare cancellation tokens from offline callers.
+            thread::park_timeout(Duration::from_millis(20));
+        }
+        if self.cancel.load(Ordering::Acquire) {
+            return false;
+        }
+        self.metrics.queued.fetch_add(1, Ordering::Relaxed);
+        self.metrics
+            .buffered_frames
+            .fetch_add((self.batch.len() / self.width) as u64, Ordering::Release);
+        let sent = self.tx.send(mem::take(&mut self.batch)).is_ok();
+        self.metrics.last_data_gen.fetch_add(1, Ordering::Release);
+        sent
     }
 
-    fn push(&mut self, mut packet: &[f32]) -> bool {
+    pub(super) fn push(&mut self, mut packet: &[f32]) -> bool {
         // Hand off the next packet immediately, then batch on frame boundaries.
         while !packet.is_empty() {
             if self.batch.is_empty() {
-                self.batch = self.recycle_rx.try_recv().unwrap_or_default();
+                self.batch = self
+                    .recycle_rx
+                    .lock()
+                    .unwrap()
+                    .try_recv()
+                    .unwrap_or_default();
                 self.batch.reserve_exact(self.chunk_samples);
             }
             let count = packet.len().min(self.chunk_samples - self.batch.len());
@@ -106,22 +190,71 @@ impl Producer {
 pub struct SymphoniaSource {
     rx: Receiver<Vec<f32>>,
     recycle_tx: SyncSender<Vec<f32>>,
-    cancel: Arc<AtomicBool>,
+    // Retain the receiver until the last PCM block has been recycled, even after EOF.
+    _recycle: Arc<Mutex<Receiver<Vec<f32>>>>,
+    pub metrics: Arc<Metrics>,
     rate: SampleRate,
     channels: ChannelCount,
     pcm: Vec<f32>,
     cursor: usize,
     pub start_ms: u64,
     pub duration_ms: Option<u64>,
+    #[cfg(test)]
     pub failed: Arc<AtomicBool>,
 }
 
 impl SymphoniaSource {
     // Position a fresh reader before handing it to the mixer. No seeks on its callback.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn open_at(path: &Path, target_ms: u64) -> Result<Self, OpenError> {
-        let file = File::open(path).map_err(Error::IoError)?;
+        Self::open_at_cancellable(path, target_ms, Arc::default())
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn open_at_cancellable(
+        path: &Path,
+        target_ms: u64,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Self, OpenError> {
+        Self::open_in_slot(path, target_ms, cancel, IoGate::default(), None)
+    }
+
+    pub fn open_in_slot(
+        path: &Path,
+        target_ms: u64,
+        cancel: Arc<AtomicBool>,
+        gate: IoGate,
+        directory: Option<std::path::PathBuf>,
+    ) -> Result<Self, OpenError> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(OpenError::Cancelled);
+        }
+        let file = File::open(path)
+            .map_err(|e| OpenError::Failed(ClassifiedError::io(e, ErrorStep::Open)))?;
+        Self::read_in_slot(Box::new(file), target_ms, cancel, gate, directory)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn open_reader(
+        source: Box<dyn MediaSource>,
+        target_ms: u64,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Self, OpenError> {
+        Self::read_in_slot(source, target_ms, cancel, IoGate::default(), None)
+    }
+
+    fn read_in_slot(
+        source: Box<dyn MediaSource>,
+        target_ms: u64,
+        cancel: Arc<AtomicBool>,
+        gate: IoGate,
+        directory: Option<std::path::PathBuf>,
+    ) -> Result<Self, OpenError> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(OpenError::Cancelled);
+        }
         let stream = MediaSourceStream::new(
-            Box::new(file),
+            source,
             MediaSourceStreamOptions {
                 buffer_len: 256 * 1024,
             },
@@ -132,6 +265,9 @@ impl SymphoniaSource {
             Default::default(),
             Default::default(),
         )?;
+        if cancel.load(Ordering::Acquire) {
+            return Err(OpenError::Cancelled);
+        }
         let track = reader
             .default_track(TrackType::Audio)
             .ok_or(Error::Unsupported("no audio track"))?;
@@ -179,7 +315,12 @@ impl SymphoniaSource {
                     Err(Error::IoError(e)) if e.kind() == ErrorKind::UnexpectedEof => {
                         return Err(OpenError::AtEnd);
                     }
-                    Err(e) => return Err(e.into()),
+                    Err(e) => {
+                        return Err(OpenError::Failed(ClassifiedError::media(
+                            e,
+                            ErrorStep::Seek,
+                        )));
+                    }
                 }
             }
         }
@@ -196,22 +337,53 @@ impl SymphoniaSource {
             cursor: 0,
             start_ms: 0,
         };
-        if !decoder.fill(Some(target_ms), &AtomicBool::new(false))? {
-            return Err(if target_ms > 0 {
+        let mut step = ErrorStep::Read;
+        if !decoder
+            .fill(Some(target_ms), &cancel, &mut step)
+            .map_err(|e| OpenError::Failed(ClassifiedError::media(e, step)))?
+        {
+            return Err(if cancel.load(Ordering::Acquire) {
+                OpenError::Cancelled
+            } else if target_ms > 0 {
                 OpenError::AtEnd
             } else {
-                Error::DecodeError("no audio frames").into()
+                OpenError::Failed(ClassifiedError::media(
+                    Error::DecodeError("no audio frames"),
+                    ErrorStep::Decode,
+                ))
             });
         }
         Self::buffered(
-            decoder.rate,
-            decoder.channels,
+            (decoder.rate, decoder.channels),
+            cancel,
             mem::take(&mut decoder.pcm),
             decoder.cursor,
             decoder.start_ms,
             duration_ms,
             move |producer| {
-                while decoder.fill(None, &producer.cancel)? {
+                loop {
+                    {
+                        let _guard = gate.lock().unwrap_or_else(|e| e.into_inner());
+                        match decoder.fill(None, &producer.cancel, &mut producer.step) {
+                            Ok(true) => {}
+                            Ok(false) => break,
+                            Err(err) => {
+                                if let Error::IoError(io) = &err
+                                    && matches!(
+                                        io.kind(),
+                                        ErrorKind::PermissionDenied | ErrorKind::NotFound
+                                    )
+                                    && !producer.cancel.load(Ordering::Acquire)
+                                    && let Some(dir) = &directory
+                                    && let Err(e) = std::fs::read_dir(dir)
+                                {
+                                    producer.step = ErrorStep::DirectoryCheck;
+                                    return Err(Error::IoError(e));
+                                }
+                                return Err(err);
+                            }
+                        }
+                    }
                     if !producer.push(&decoder.pcm) {
                         break;
                     }
@@ -221,9 +393,9 @@ impl SymphoniaSource {
         )
     }
 
-    fn buffered(
-        rate: SampleRate,
-        channels: ChannelCount,
+    pub(super) fn buffered(
+        (rate, channels): (SampleRate, ChannelCount),
+        cancel: Arc<AtomicBool>,
         pcm: Vec<f32>,
         cursor: usize,
         start_ms: u64,
@@ -233,46 +405,107 @@ impl SymphoniaSource {
         let (chunk_samples, capacity) = buffer_layout(rate, channels);
         let (tx, rx) = mpsc::sync_channel(capacity);
         let (recycle_tx, recycle_rx) = mpsc::sync_channel(capacity + 2);
-        let cancel = Arc::new(AtomicBool::new(false));
+        let recycle_rx = Arc::new(Mutex::new(recycle_rx));
+        let width = usize::from(channels.get());
+        let metrics = Arc::new(Metrics {
+            buffered_frames: AtomicU64::new(((pcm.len() - cursor) / width) as u64),
+            cancel: cancel.clone(),
+            ..Default::default()
+        });
+        #[cfg(test)]
         let failed = Arc::new(AtomicBool::new(false));
         let mut producer = Producer {
             tx,
-            recycle_rx,
+            recycle_rx: recycle_rx.clone(),
+            metrics: metrics.clone(),
+            capacity,
+            width,
+            step: ErrorStep::Decode,
             cancel: cancel.clone(),
             chunk_samples,
             batch: Vec::new(),
             first: true,
         };
+        #[cfg(test)]
         let failure = failed.clone();
         thread::Builder::new()
             .name("musicplayer-decoder".into())
             .spawn(move || {
-                let result = decode(&mut producer);
-                // Deliver all valid samples and publish failure before disconnecting.
-                if producer.flush() && result.is_err() && !producer.cancel.load(Ordering::Acquire) {
-                    failure.store(true, Ordering::Release);
+                let metrics = producer.metrics.clone();
+                let _ = metrics.producer.set(thread::current());
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    decode(&mut producer)
+                }));
+                // Publish errors immediately. Only offline readers drain partial batches on failure.
+                let reason = match result {
+                    _ if producer.cancel.load(Ordering::Acquire) => TerminationReason::Cancelled,
+                    Ok(Ok(())) if producer.flush() => TerminationReason::Eof,
+                    Ok(Ok(())) => TerminationReason::Cancelled,
+                    Ok(Err(err)) => {
+                        TerminationReason::Error(ClassifiedError::media(err, producer.step))
+                    }
+                    Err(_) => {
+                        TerminationReason::Error(ClassifiedError::new(Internal, producer.step))
+                    }
+                };
+                #[cfg(test)]
+                failure.store(
+                    matches!(reason, TerminationReason::Error(_)),
+                    Ordering::Release,
+                );
+                let eof = matches!(reason, TerminationReason::Eof);
+                let _ = metrics.terminated_reason.set(reason);
+                metrics.producer_eof.store(eof, Ordering::Release);
+                if matches!(metrics.reason(), TerminationReason::Error(_)) {
+                    producer.flush();
                 }
             })
-            .map_err(Error::IoError)?;
-
+            .map_err(|_| OpenError::Failed(ClassifiedError::new(Internal, ErrorStep::Decode)))?;
         Ok(Self {
             rx,
             recycle_tx,
-            cancel,
+            _recycle: recycle_rx,
+            metrics,
             rate,
             channels,
             pcm,
             cursor,
             start_ms,
             duration_ms,
+            #[cfg(test)]
             failed,
         })
+    }
+
+    pub fn into_playback_source(self, rebuffer_frames: u64) -> PlaybackSource {
+        PlaybackSource {
+            source: self,
+            channel_index: 0,
+            silence: false,
+            rebuffer_frames,
+        }
+    }
+
+    fn replace_chunk(&mut self, next: Vec<f32>) {
+        let mut old = mem::replace(&mut self.pcm, next);
+        self.cursor = 0;
+        old.clear();
+        // At most capacity + 2 chunks exist. The retained receiver cannot disconnect.
+        let _ = self.recycle_tx.try_send(old);
+        self.metrics.queued.fetch_sub(1, Ordering::Release);
+        self.metrics.wake();
     }
 }
 
 impl Decoder {
-    fn fill(&mut self, target: Option<u64>, cancel: &AtomicBool) -> Result<bool, Error> {
+    fn fill(
+        &mut self,
+        target: Option<u64>,
+        cancel: &AtomicBool,
+        step: &mut ErrorStep,
+    ) -> Result<bool, Error> {
         while !cancel.load(Ordering::Acquire) {
+            *step = ErrorStep::Read;
             let Some(packet) = self.reader.next_packet()? else {
                 break;
             };
@@ -282,6 +515,7 @@ impl Decoder {
             if packet.track_id != self.track {
                 continue;
             }
+            *step = ErrorStep::Decode;
             let audio = self.decoder.decode(&packet)?;
             if cancel.load(Ordering::Acquire) {
                 break;
@@ -344,10 +578,7 @@ impl Iterator for SymphoniaSource {
                 Err(TryRecvError::Empty) => self.rx.recv().ok()?,
                 Err(TryRecvError::Disconnected) => return None,
             };
-            let mut old = mem::replace(&mut self.pcm, next);
-            self.cursor = 0;
-            old.clear();
-            let _ = self.recycle_tx.try_send(old);
+            self.replace_chunk(next);
         }
         let sample = self.pcm[self.cursor];
         self.cursor += 1;
@@ -358,7 +589,7 @@ impl Iterator for SymphoniaSource {
 impl Drop for SymphoniaSource {
     fn drop(&mut self) {
         // Dropping rx wakes a blocked sender without joining on the mixer thread.
-        self.cancel.store(true, Ordering::Release);
+        self.metrics.stop();
     }
 }
 
@@ -378,6 +609,95 @@ impl Source for SymphoniaSource {
     }
 }
 
+pub struct PlaybackSource {
+    source: SymphoniaSource,
+    channel_index: u16,
+    silence: bool,
+    rebuffer_frames: u64,
+}
+
+impl Iterator for PlaybackSource {
+    type Item = f32;
+    fn next(&mut self) -> Option<f32> {
+        let source = &mut self.source;
+        let metrics = &source.metrics;
+        if self.channel_index == 0 {
+            metrics.callback_ticks.fetch_add(1, Ordering::Relaxed);
+            if metrics.cancel.load(Ordering::Acquire)
+                || matches!(
+                    metrics.reason(),
+                    TerminationReason::Error(_) | TerminationReason::Cancelled
+                )
+            {
+                return None;
+            }
+            if metrics.producer_eof.load(Ordering::Acquire)
+                && metrics.buffered_frames.load(Ordering::Acquire) == 0
+            {
+                return None;
+            }
+            // Reconsider silence only between interleaved frames.
+            self.silence = metrics.underrunning.load(Ordering::Relaxed)
+                && metrics.buffered_frames.load(Ordering::Acquire) < self.rebuffer_frames
+                && !metrics.producer_eof.load(Ordering::Acquire);
+            if !self.silence && source.cursor == source.pcm.len() {
+                match source.rx.try_recv() {
+                    Ok(next) => source.replace_chunk(next),
+                    Err(TryRecvError::Empty)
+                        if metrics.producer_eof.load(Ordering::Acquire)
+                            && metrics.buffered_frames.load(Ordering::Acquire) == 0 =>
+                    {
+                        return None;
+                    }
+                    Err(TryRecvError::Empty) => self.silence = true,
+                    Err(TryRecvError::Disconnected) => return None,
+                }
+            }
+            source
+                .metrics
+                .underrunning
+                .store(self.silence, Ordering::Release);
+        }
+        let sample = if self.silence {
+            0.0
+        } else {
+            let sample = source.pcm[source.cursor];
+            source.cursor += 1;
+            sample
+        };
+        self.channel_index += 1;
+        if self.channel_index == source.channels.get() {
+            self.channel_index = 0;
+            if !self.silence {
+                source
+                    .metrics
+                    .consumed_valid_frames
+                    .fetch_add(1, Ordering::Relaxed);
+                source
+                    .metrics
+                    .buffered_frames
+                    .fetch_sub(1, Ordering::Release);
+            }
+        }
+        Some(sample)
+    }
+}
+
+impl Source for PlaybackSource {
+    fn current_span_len(&self) -> Option<usize> {
+        None
+    }
+    fn channels(&self) -> ChannelCount {
+        self.source.channels
+    }
+    fn sample_rate(&self) -> SampleRate {
+        self.source.rate
+    }
+    fn total_duration(&self) -> Option<Duration> {
+        self.source.total_duration()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -388,8 +708,11 @@ mod tests {
         decode: impl FnOnce(&mut Producer) -> Result<(), Error> + Send + 'static,
     ) -> SymphoniaSource {
         SymphoniaSource::buffered(
-            SampleRate::new(48_000).unwrap(),
-            ChannelCount::new(2).unwrap(),
+            (
+                SampleRate::new(48_000).unwrap(),
+                ChannelCount::new(2).unwrap(),
+            ),
+            Arc::default(),
             vec![0.0, -0.0],
             0,
             0,
@@ -517,5 +840,119 @@ mod tests {
             assert_eq!(stream.next(), Some(4.0));
             assert_eq!(stream.next(), None);
         }
+    }
+}
+
+#[cfg(test)]
+mod playback_tests {
+    use super::*;
+    use std::time::Instant;
+    const TIMEOUT: Duration = Duration::from_secs(2);
+
+    fn stalled() -> (
+        PlaybackSource,
+        Arc<Metrics>,
+        mpsc::Sender<Vec<f32>>,
+        mpsc::Receiver<()>,
+    ) {
+        let (tx, rx) = mpsc::channel::<Vec<f32>>();
+        let (ready, ack) = mpsc::channel();
+        let stream = SymphoniaSource::buffered(
+            (
+                SampleRate::new(48000).unwrap(),
+                ChannelCount::new(2).unwrap(),
+            ),
+            Arc::default(),
+            vec![0.25, -0.25],
+            0,
+            0,
+            None,
+            move |producer| {
+                while let Ok(samples) = rx.recv_timeout(TIMEOUT) {
+                    if !producer.push(&samples) || !producer.flush() {
+                        break;
+                    }
+                    ready.send(()).unwrap();
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        let metrics = stream.metrics.clone();
+        (stream.into_playback_source(3), metrics, tx, ack)
+    }
+
+    #[test]
+    fn buffered_stall_is_bit_exact_and_recovery_is_frame_aligned() {
+        let (mut stream, metrics, tx, ready) = stalled();
+        tx.send(vec![1., -1., 2., -2.]).unwrap();
+        ready.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(
+            stream.by_ref().take(6).collect::<Vec<_>>(),
+            [0.25, -0.25, 1., -1., 2., -2.]
+        );
+        assert!(!metrics.underrunning.load(Ordering::Acquire));
+        let start = Instant::now();
+        assert!(stream.by_ref().take(96001).all(|v| v == 0.));
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(metrics.underrunning.load(Ordering::Acquire));
+        assert_eq!(metrics.buffered_frames.load(Ordering::Acquire), 0);
+        assert_eq!(metrics.consumed_valid_frames.load(Ordering::Acquire), 3);
+        tx.send(vec![3., -3.]).unwrap();
+        ready.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(stream.by_ref().take(2).collect::<Vec<_>>(), [0., 0.]);
+        tx.send(vec![4., -4., 5., -5.]).unwrap();
+        ready.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(stream.next(), Some(0.));
+        assert_eq!(
+            stream.by_ref().take(6).collect::<Vec<_>>(),
+            [3., -3., 4., -4., 5., -5.]
+        );
+        assert_eq!(metrics.consumed_valid_frames.load(Ordering::Acquire), 6);
+        assert!(!metrics.underrunning.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn eof_releases_short_tail_even_mid_silence() {
+        let (mut stream, metrics, tx, ready) = stalled();
+        assert_eq!(
+            stream.by_ref().take(3).collect::<Vec<_>>(),
+            [0.25, -0.25, 0.]
+        );
+        tx.send(vec![6., -6.]).unwrap();
+        ready.recv_timeout(TIMEOUT).unwrap();
+        drop(tx);
+        let start = Instant::now();
+        while !metrics.producer_eof.load(Ordering::Acquire) {
+            assert!(start.elapsed() < TIMEOUT);
+            thread::yield_now();
+        }
+        assert_eq!(stream.by_ref().take(6).collect::<Vec<_>>(), [0., 6., -6.]);
+        assert_eq!(metrics.consumed_valid_frames.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn producer_panic_is_internal_and_never_silence() {
+        let source = SymphoniaSource::buffered(
+            (
+                SampleRate::new(48000).unwrap(),
+                ChannelCount::new(2).unwrap(),
+            ),
+            Arc::default(),
+            vec![1., -1.],
+            0,
+            0,
+            None,
+            |_| panic!("test exit"),
+        )
+        .unwrap();
+        let metrics = source.metrics.clone();
+        let start = Instant::now();
+        while matches!(metrics.reason(), TerminationReason::Running) {
+            assert!(start.elapsed() < TIMEOUT);
+            thread::yield_now();
+        }
+        assert!(matches!(metrics.reason(),TerminationReason::Error(e) if e.kind==Internal));
+        assert_eq!(source.into_playback_source(3).next(), None);
     }
 }

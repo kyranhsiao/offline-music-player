@@ -306,15 +306,16 @@ header {
   font-size: 13px;
   white-space: nowrap;
 }
-.choose, .play {
+.choose, .play, aside .retry {
   color: var(--white);
   background: linear-gradient(var(--accent-shade), var(--accent-shade)), var(--accent);
   box-shadow: inset 0 1px 1px var(--button-rim), inset 0 -1px 1px var(--shade),
     0 3px 9px -3px var(--accent-shadow);
 }
-:is(.choose, .play):enabled:hover {
+:is(.choose, .play):enabled:hover, aside .retry:enabled:hover {
   background: var(--accent-hover);
-  box-shadow: inset 0 1px 1px var(--button-rim), 0 4px 13px -2px var(--accent-shadow);
+  box-shadow: inset 0 1px 1px var(--button-rim), inset 0 -1px 1px var(--shade),
+    0 4px 13px -2px var(--accent-shadow);
 }
 .choose { gap: 7px; font-weight: 600; padding: 0 15px }
 .refresh, .theme, aside button {
@@ -714,27 +715,49 @@ input::-webkit-slider-thumb {
   transition: transform .16s var(--ease);
 }
 input:disabled::-webkit-slider-thumb { visibility: hidden }
+.now > div, .immersive-meta { position: relative }
+.now > div:has(.buffering) { flex: 1 }
+.now div:has(.buffering) small, .immersive-meta:has(.buffering) p { visibility: hidden }
+.buffering {
+  position: absolute;
+  bottom: -1px;
+  left: 0;
+  width: max-content;
+  padding: 0 0 0 8px;
+  gap: 6px;
+  height: 21px;
+  color: color-mix(in srgb, var(--accent-text) 55%, var(--ink));
+  background: var(--jade-wash);
+  white-space: nowrap;
+}
+.immersive-meta .buffering { left: 50%; transform: translateX(-50%) }
+.buffering button { height: 21px; padding: 0 8px; background: var(--jade-wash); font-weight: 600 }
+span.buffering button:enabled:hover { background: var(--selection) }
+aside .action { padding: 0 12px; gap: 5px; white-space: nowrap; font-weight: 550 }
+aside .export { min-width: 95px }
+aside .export:disabled { opacity: 1; cursor: progress }
 aside.glass-surface {
   position: fixed;
   z-index: 50;
   left: 50%;
   bottom: 108px;
   transform: translateX(-50%);
-  max-width: 85%;
+  max-width: min(94%, 840px);
   width: max-content;
-  gap: 10px;
+  flex-wrap: wrap;
+  justify-content: center;
+  column-gap: 8px;
+  row-gap: 6px;
   padding: 5px 6px 5px 15px;
   border-radius: 24px;
-  background: linear-gradient(var(--warning-wash), var(--warning-wash)), var(--glass-fill);
-  box-shadow: inset 0 1.5px 2px var(--glint), inset 0 -2px 4px var(--jade-wash),
-    0 2px 6px -2px var(--shade);
+  background: linear-gradient(var(--warning-wash), var(--warning-wash)), var(--glass-fill), rgb(var(--bg-rgb) / .58);
   font-size: 13px;
   overflow-wrap: anywhere;
 }
 aside.glass-surface[data-immersive="true"] { top: 18px; bottom: auto }
 aside[data-immersive="true"] span { max-height: 3em }
 aside > svg { color: var(--warn) }
-aside span { max-height: 25vh; overflow: auto; -webkit-user-select: text; user-select: text }
+aside span { flex: 1 1 170px; min-width: 0; max-height: 25vh; overflow: auto; -webkit-user-select: text; user-select: text }
 
 .immersive {
   --progress-color: var(--accent-text);
@@ -963,6 +986,9 @@ button.lyric-line[data-state="inactive"]:enabled:hover { opacity: .88 }
 button.lyric-line:enabled:active { background: var(--control) }
 
 @media (max-width: 790px) {
+  aside.glass-surface { column-gap: 6px; font-size: 12px }
+  aside .action { padding: 0 9px }
+  aside .export { min-width: 86px }
   header { gap: 7px }
   .search { flex-basis: 184px; padding-left: 10px }
   .choose { padding: 0 12px }
@@ -1002,8 +1028,25 @@ button.lyric-line:enabled:active { background: var(--control) }
   body:has(aside[data-immersive="true"]) .immersive-player { gap: 5px; line-height: 1.25 }
 }
 @media (prefers-reduced-transparency: reduce) {
+  .choose, .play, aside .retry { background-image: none; box-shadow: none }
+  :is(.choose, .play):enabled:hover, aside .retry:enabled:hover { box-shadow: none }
+  .refresh, .theme, aside button:not(.retry), .buffering, .buffering button {
+    background: var(--bg);
+    border: 1px solid var(--rail);
+    box-shadow: none;
+  }
+  :is(.refresh, .theme, aside button:not(.retry)):enabled:hover,
+  .buffering, .buffering button { background: var(--row-solid) }
+  .buffering button {
+    --selection: color-mix(in srgb, var(--row-solid) 88%, var(--accent-text));
+    margin-right: -1px;
+  }
   .search, .search:focus-within { background: var(--bg); border: 1px solid var(--rail); box-shadow: none }
-  .art:not(.art-trigger) { background: var(--row-solid); border: 1px solid var(--rail); box-shadow: none }
+  .art:not(.art-trigger) {
+    background: var(--row-solid);
+    border: 1px solid var(--rail);
+    box-shadow: none;
+  }
   .ambient, .immersive-wash { display: none }
   .glass-surface, aside.glass-surface, .immersive-controls .glass-control,
   .row.active, .headings[data-scrolled="true"], :is(.art-trigger, .hero-art)::before {

@@ -1,29 +1,36 @@
 import { useEffect, useMemo, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
-import { isTauri, type TrackLyrics } from './types'
+import { loadArtwork } from './artwork'
+import { isTauri, type TrackExtras } from './types'
 
-export function useLyrics(trackId: string | null, scanId: number): TrackLyrics | null {
-  const cache = useMemo(() => new Map<string, TrackLyrics | null>(), [])
-  const key = isTauri && trackId ? `${scanId}\0${trackId}` : null
-  const [current, setCurrent] = useState<{ key: string; lyrics: TrackLyrics | null }>()
+type Extras = Awaited<ReturnType<typeof loadArtwork>> & Pick<TrackExtras, 'lyrics'>
+const empty: Extras = { url: null, colors: null, lyrics: null }
 
+async function load(trackId: string): Promise<Extras> {
+  const { artwork, lyrics } = await invoke<TrackExtras>('get_track_extras', { trackId })
+  const art = await loadArtwork(artwork).catch(() => ({ url: null, colors: null }))
+  return { ...art, lyrics }
+}
+
+export function useTrackExtras(trackId: string | null, scanId: number, recoveryEpoch: number): Extras {
+  const cache = useMemo(() => new Map<string, Extras>(), [scanId])
+  const [current, setCurrent] = useState<{ id: string; scanId: number; data: Extras }>()
   useEffect(() => {
-    if (!key) return
-    const cached = cache.get(key)
-    if (cached !== undefined) {
-      cache.delete(key)
-      cache.set(key, cached)
-      return
-    }
+    if (!isTauri || !trackId) return
     let live = true
-    void invoke<TrackLyrics | null>('get_track_lyrics', { trackId }).then(lyrics => {
+    const apply = (data: Extras) => {
       if (!live) return
-      cache.set(key, lyrics)
+      cache.delete(trackId)
+      cache.set(trackId, data)
       if (cache.size > 24) cache.delete(cache.keys().next().value!)
-      setCurrent({ key, lyrics })
-    }).catch(() => {})
+      setCurrent({ id: trackId, scanId, data })
+    }
+    const cached = cache.get(trackId)
+    if (cached) apply(cached)
+    else void load(trackId).then(apply).catch(() => {
+      if (live) setCurrent({ id: trackId, scanId, data: empty })
+    })
     return () => { live = false }
-  }, [key, trackId, cache])
-
-  return key ? (current?.key === key ? current.lyrics : cache.get(key) ?? null) : null
+  }, [trackId, scanId, cache, recoveryEpoch])
+  return current?.id === trackId && current.scanId === scanId ? current.data : empty
 }

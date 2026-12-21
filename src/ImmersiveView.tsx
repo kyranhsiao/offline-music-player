@@ -1,5 +1,5 @@
 import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react'
-import defaultCover from './assets/default-cover.jpg'
+import defaultCover from './assets/default-cover.svg'
 import type { ImmersiveStage, LyricLine, Track, TrackLyrics } from './types'
 
 type Props = {
@@ -18,6 +18,7 @@ type Props = {
   playing: boolean
   timeline: ReactNode
   controls: ReactNode
+  hint: ReactNode
 }
 
 function currentLine(lyrics: TrackLyrics, elapsed: number) {
@@ -167,7 +168,7 @@ const LyricsPanel = memo(function LyricsPanel({
 
 export function ImmersiveView({
   stage, reduced, onClose, trigger, track, details, artwork, lyrics, elapsed, duration, previewing,
-  onSeek, playing, timeline, controls,
+  onSeek, playing, timeline, controls, hint,
 }: Props) {
   const open = stage !== 'closed'
   const dialog = useRef<HTMLDivElement>(null)
@@ -232,8 +233,7 @@ export function ImmersiveView({
       }
       if (e.key !== 'Tab' || e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || !dialog.current) return
       const items = Array.from(dialog.current.querySelectorAll<HTMLElement>('button:enabled:not([tabindex="-1"]), input:enabled, [tabindex="0"]'))
-      const dismiss = document.querySelector<HTMLButtonElement>('aside[data-immersive="true"] button')
-      if (dismiss) items.push(dismiss)
+      items.push(...document.querySelectorAll<HTMLButtonElement>('aside[data-immersive="true"] button:enabled'))
       const index = items.findIndex(item => item === document.activeElement)
       const next = e.shiftKey ? (index <= 0 ? items.length - 1 : index - 1) : (index + 1) % items.length
       e.preventDefault()
@@ -247,7 +247,7 @@ export function ImmersiveView({
   }, [open, trigger, close])
 
   const shown = lyrics?.lines.length ? lyrics : previous
-  const cover = <button type="button" className="hero-art" data-playing={playing}
+  const cover = <button type="button" className="hero-art" data-playing={playing && !previewing}
     aria-label="退出沉浸模式" title="点击封面退出沉浸模式 (Esc)" onClick={close}>
     <span className="cover-media">
       <img key={artwork ? track?.id : 'default'} src={artwork ?? defaultCover} alt="" draggable={false}/>
@@ -271,6 +271,7 @@ export function ImmersiveView({
         <div className="immersive-meta">
           <h2 title={track?.title}>{track?.title}</h2>
           <p title={details}>{details}</p>
+          {hint}
         </div>
         {timeline}
         <div className="immersive-controls">{controls}</div>

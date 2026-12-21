@@ -17,6 +17,7 @@ pub struct TrackLyrics {
 #[derive(Clone, Debug, Serialize)]
 pub struct Track {
     pub id: String,
+    pub file_size: Option<u64>,
     pub file_name: String,
     pub relative_path: String,
     pub title: String,
@@ -52,6 +53,9 @@ pub struct PlaybackSnapshot {
     pub position: PlaybackPosition,
     pub track_id: Option<String>,
     pub playing: bool,
+    pub phase: PlaybackPhase,
+    pub play_requested: bool,
+    pub can_retry: bool,
     pub mode: PlayMode,
     pub volume: f32,
     pub muted: bool,
@@ -88,6 +92,13 @@ pub enum ScanEvent {
         scan_id: u64,
         patches: Vec<TrackMetaPatch>,
     },
+    Cancelled {
+        scan_id: u64,
+    },
+    Failed {
+        scan_id: u64,
+        message: String,
+    },
     Finished {
         scan_id: u64,
     },
@@ -95,6 +106,40 @@ pub enum ScanEvent {
 
 #[derive(Clone, Serialize)]
 pub struct PlayerErrorEvent {
+    pub kind: PlaybackErrorKind,
+    pub playback_id: u64,
+    pub retryable: bool,
+    pub os_code: Option<i32>,
     pub track_id: Option<String>,
     pub message: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaybackErrorKind {
+    Content,
+    FileMissing,
+    PermissionDenied,
+    StorageUnavailable,
+    OutputUnavailable,
+    Internal,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaybackPhase {
+    Idle,
+    Opening,
+    Playing,
+    Paused,
+    Seeking,
+    Buffering,
+    StorageUnavailable,
+    OutputUnavailable,
+}
+
+#[derive(Clone, Default, Debug, Serialize)]
+pub struct TrackExtras {
+    pub artwork: Option<String>,
+    pub lyrics: Option<TrackLyrics>,
 }

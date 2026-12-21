@@ -3,6 +3,8 @@ const paths = {
   moon: <path d="M20.7 14.1A9 9 0 0 1 9.9 3.3a9 9 0 1 0 10.8 10.8Z"/>,
   themeAuto: <><circle cx="12" cy="12" r="9"/><path fill="currentColor" stroke="none" d="M12 3a9 9 0 0 1 0 18Z"/></>,
   folder: <path d="M3 7V5a1 1 0 0 1 1-1h5l2 2h8a1 1 0 0 1 1 1v2M3 7v11a1 1 0 0 0 1 1h15a1 1 0 0 0 1-.8L22 10H6l-2 8" />,
+  download: <path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/>,
+  retry: <path d="M4 10a8 8 0 1 1 1 7M4 4v6h6"/>,
   refresh: <path d="M20 10a8 8 0 0 0-14-3L4 10m0-6v6h6m-6 4a8 8 0 0 0 14 3l2-3m0 6v-6h-6" />,
   search: <><circle cx="11" cy="11" r="7"/><path d="m20 20-3.8-3.8"/></>,
   close: <path d="m6 6 12 12M18 6 6 18" />,

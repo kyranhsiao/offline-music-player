@@ -1,16 +1,19 @@
 mod audio;
 mod config;
 mod decoder;
+mod diagnostics;
+mod errors;
 mod lyrics;
 #[cfg(test)]
 mod media_tests;
 mod models;
 mod queue;
 mod scanner;
+mod scheduler;
 
 use audio::{Command, Controller};
-use models::{InitialState, PlayMode, PlaybackSnapshot, ScanEvent, TrackLyrics};
-use std::{path::Path, sync::atomic::Ordering};
+use models::{InitialState, PlayMode, PlaybackSnapshot, ScanEvent, TrackExtras, TrackLyrics};
+
 use tauri::{AppHandle, Manager, State, async_runtime, ipc::Channel};
 use tauri_plugin_dialog::DialogExt;
 
@@ -22,7 +25,10 @@ async fn get_initial_state(controller: State<'_, Controller>) -> Result<InitialS
 }
 
 #[tauri::command]
-async fn pick_directory(app: AppHandle) -> Result<Option<String>, String> {
+async fn pick_directory(
+    app: AppHandle,
+    controller: State<'_, Controller>,
+) -> Result<Option<String>, String> {
     let (tx, mut rx) = async_runtime::channel(1);
     app.dialog().file().pick_folder(move |selected| {
         let _ = tx.try_send(selected);
@@ -32,31 +38,34 @@ async fn pick_directory(app: AppHandle) -> Result<Option<String>, String> {
         .flatten()
         .map(|p| {
             p.into_path()
-                .map(|path| config::clean_accessible_dir(&path.to_string_lossy()))
+                .map(|path| {
+                    controller
+                        .scheduler
+                        .clear_volume_fault(&scheduler::volume_key(&path));
+                    path.to_string_lossy().into_owned()
+                })
                 .map_err(|e| format!("无法读取所选目录：{e}"))
         })
         .transpose()
 }
 
 #[tauri::command]
-async fn scan_directory(
-    app: AppHandle,
+fn scan_directory(
+    controller: State<Controller>,
     directory: String,
     on_event: Channel<ScanEvent>,
 ) -> Result<(), String> {
-    let scan_id = app
-        .state::<Controller>()
-        .scan_id
-        .fetch_add(1, Ordering::AcqRel)
-        + 1;
-    async_runtime::spawn_blocking(move || {
-        let controller = app.state::<Controller>();
-        scanner::scan(directory, scan_id, &controller.scan_id, |event| {
-            controller.send(Command::Scan(event, on_event.clone()))
-        })
-    })
-    .await
-    .map_err(|e| format!("扫描目录失败：{e}"))?
+    controller.send(Command::StartScan(directory, on_event))
+}
+
+#[tauri::command]
+async fn get_track_extras(
+    controller: State<'_, Controller>,
+    track_id: String,
+) -> Result<TrackExtras, String> {
+    let (tx, mut rx) = async_runtime::channel(1);
+    controller.send(Command::Extras(track_id, tx))?;
+    rx.recv().await.ok_or("曲目信息暂不可用。")?
 }
 
 #[tauri::command]
@@ -64,14 +73,7 @@ async fn get_track_artwork(
     controller: State<'_, Controller>,
     track_id: String,
 ) -> Result<Option<String>, String> {
-    let (tx, mut rx) = async_runtime::channel(1);
-    controller.send(Command::HasTrack(track_id.clone(), tx))?;
-    if rx.recv().await != Some(true) {
-        return Ok(None);
-    }
-    async_runtime::spawn_blocking(move || scanner::artwork(Path::new(&track_id)))
-        .await
-        .map_err(|e| format!("读取封面失败：{e}"))
+    Ok(get_track_extras(controller, track_id).await?.artwork)
 }
 
 #[tauri::command]
@@ -79,14 +81,36 @@ async fn get_track_lyrics(
     controller: State<'_, Controller>,
     track_id: String,
 ) -> Result<Option<TrackLyrics>, String> {
+    Ok(get_track_extras(controller, track_id).await?.lyrics)
+}
+
+#[tauri::command]
+async fn export_diagnostics(
+    app: AppHandle,
+    controller: State<'_, Controller>,
+) -> Result<Option<String>, String> {
     let (tx, mut rx) = async_runtime::channel(1);
-    controller.send(Command::HasTrack(track_id.clone(), tx))?;
-    if rx.recv().await != Some(true) {
+    controller.send(Command::Diagnostics(tx))?;
+    let report = rx.recv().await.ok_or("无法读取诊断信息。")?;
+    let (tx, mut rx) = async_runtime::channel(1);
+    app.dialog()
+        .file()
+        .set_file_name("musicplayer-diagnostics.json")
+        .add_filter("JSON", &["json"])
+        .save_file(move |file| {
+            let _ = tx.try_send(file);
+        });
+    let Some(file) = rx.recv().await.flatten() else {
         return Ok(None);
-    }
-    async_runtime::spawn_blocking(move || lyrics::lyrics(Path::new(&track_id)))
-        .await
-        .map_err(|e| format!("读取歌词失败：{e}"))
+    };
+    let path = file.into_path().map_err(|_| "无法访问所选位置。")?;
+    async_runtime::spawn_blocking(move || {
+        let bytes = serde_json::to_vec_pretty(&report).map_err(|_| "无法生成诊断信息。")?;
+        config::atomic_write(&path, &bytes).map_err(|_| "导出失败，请检查保存位置。")?;
+        Ok(Some(config::clean_windows_path(&path.to_string_lossy())))
+    })
+    .await
+    .map_err(|_| "无法导出诊断信息。")?
 }
 
 #[tauri::command]
@@ -121,6 +145,26 @@ async fn seek_track(
 }
 
 #[tauri::command]
+async fn retry_playback(
+    controller: State<'_, Controller>,
+    playback_id: Option<u64>,
+) -> Result<PlaybackSnapshot, String> {
+    let (tx, mut rx) = async_runtime::channel(1);
+    controller.send(Command::Retry(playback_id, tx))?;
+    rx.recv().await.ok_or_else(|| "无法读取播放状态。".into())
+}
+
+#[tauri::command]
+async fn cancel_playback(
+    controller: State<'_, Controller>,
+    playback_id: Option<u64>,
+) -> Result<PlaybackSnapshot, String> {
+    let (tx, mut rx) = async_runtime::channel(1);
+    controller.send(Command::Cancel(playback_id, tx))?;
+    rx.recv().await.ok_or_else(|| "无法读取播放状态。".into())
+}
+
+#[tauri::command]
 fn set_play_mode(controller: State<Controller>, mode: PlayMode) -> Result<(), String> {
     controller.send(Command::Mode(mode))
 }
@@ -144,7 +188,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            let storage = config::Storage::for_app(app.path().app_config_dir()?);
+            let storage = app.path().app_config_dir()?;
             app.manage(Controller::spawn(app.handle().clone(), storage));
             Ok(())
         })
@@ -152,6 +196,8 @@ pub fn run() {
             get_initial_state,
             pick_directory,
             scan_directory,
+            export_diagnostics,
+            get_track_extras,
             get_track_artwork,
             get_track_lyrics,
             play_track,
@@ -159,6 +205,8 @@ pub fn run() {
             next_track,
             prev_track,
             seek_track,
+            retry_playback,
+            cancel_playback,
             set_play_mode,
             set_theme,
             set_volume,

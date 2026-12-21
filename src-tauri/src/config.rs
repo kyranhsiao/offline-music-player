@@ -1,7 +1,11 @@
 use serde::{Deserialize, Serialize};
 use std::{
-    fs, io,
+    fs,
+    io::{self, Write},
     path::{Path, PathBuf},
+    sync::{Arc, Condvar, Mutex},
+    thread,
+    time::Duration,
 };
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -29,10 +33,6 @@ pub struct Storage {
 }
 
 impl Storage {
-    pub fn for_app(fallback_config_dir: PathBuf) -> Self {
-        Self::resolve(std::env::current_exe().ok(), fallback_config_dir)
-    }
-
     pub fn resolve(exe_path: Option<PathBuf>, fallback_config_dir: PathBuf) -> Self {
         Self::resolve_with(
             exe_path.as_deref(),
@@ -64,18 +64,36 @@ impl Storage {
     }
 
     pub fn load_config(&self) -> Config {
-        fs::read(self.config_dir.join("config.json"))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        ["config.json", "config.json.bak"]
+            .into_iter()
+            .find_map(|name| {
+                serde_json::from_slice(&fs::read(self.config_dir.join(name)).ok()?).ok()
+            })
             .unwrap_or_default()
     }
-
+    #[cfg(test)]
     pub fn save_config(&self, config: &Config) -> io::Result<()> {
+        self.save_config_atomic(config)
+    }
+    pub fn save_config_atomic(&self, config: &Config) -> io::Result<()> {
+        self.save_with(config, |src, dest| fs::rename(src, dest))
+    }
+    fn save_with(
+        &self,
+        config: &Config,
+        replace: impl FnOnce(&Path, &Path) -> io::Result<()>,
+    ) -> io::Result<()> {
         fs::create_dir_all(&self.config_dir)?;
-        fs::write(
-            self.config_dir.join("config.json"),
-            serde_json::to_vec_pretty(config)?,
-        )
+        let path = self.config_dir.join("config.json");
+        write_with(&path, &serde_json::to_vec_pretty(config)?, |tmp, dest| {
+            if let Ok(bytes) = fs::read(dest)
+                && serde_json::from_slice::<Config>(&bytes).is_ok()
+            {
+                let _ = atomic_write(&self.config_dir.join("config.json.bak"), &bytes);
+            }
+            // Never delete the previous config to work around a Windows sharing violation.
+            replace(tmp, dest)
+        })
     }
 
     pub fn set_last_directory(&self, config: &mut Config, directory: &str) {
@@ -97,6 +115,175 @@ impl Storage {
         };
         let dir = Path::new(&path);
         (dir.is_absolute() && dir.is_dir()).then(|| clean_accessible_dir(&path))
+    }
+}
+
+pub fn atomic_write(dest: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_with(dest, bytes, |tmp, dest| fs::rename(tmp, dest))
+}
+fn write_with(
+    dest: &Path,
+    bytes: &[u8],
+    replace: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let dir = dest.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let tmp = dir.join(format!(".config.{:016x}.tmp", rand::random::<u64>()));
+    let mut file = fs::File::create_new(&tmp)?;
+    let result = (move || {
+        file.write_all(bytes)?;
+        file.flush()?;
+        file.sync_all()
+    })()
+    .and_then(|()| replace(&tmp, dest));
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    #[cfg(unix)]
+    if result.is_ok() {
+        let _ = fs::File::open(dir).and_then(|f| f.sync_all());
+    }
+    result
+}
+
+pub enum ConfigEvent {
+    Loaded {
+        config: Config,
+        last_directory: Option<String>,
+        config_volume: String,
+    },
+    SaveFailed(Option<i32>),
+}
+#[derive(Default)]
+struct Writes {
+    desired: Option<Config>,
+    saved: Option<Config>,
+    faulted: bool,
+    write_paused: bool,
+    shutdown: bool,
+    version: u64,
+}
+#[derive(Default)]
+struct WorkerState {
+    writes: Mutex<Writes>,
+    wake: Condvar,
+}
+pub struct AsyncConfigStore(Arc<WorkerState>);
+impl AsyncConfigStore {
+    pub fn spawn(
+        exe_path: Option<PathBuf>,
+        fallback: PathBuf,
+        on_event: impl Fn(ConfigEvent) + Send + 'static,
+    ) -> Self {
+        Self::spawn_with(
+            move || Storage::resolve(exe_path, fallback),
+            Storage::save_config_atomic,
+            on_event,
+        )
+    }
+    pub(crate) fn spawn_with(
+        resolve: impl FnOnce() -> Storage + Send + 'static,
+        write: impl Fn(&Storage, &Config) -> io::Result<()> + Send + 'static,
+        on_event: impl Fn(ConfigEvent) + Send + 'static,
+    ) -> Self {
+        let state = Arc::new(WorkerState::default());
+        let worker = state.clone();
+        thread::spawn(move || {
+            let storage = resolve();
+            let config = storage.load_config();
+            let last_directory = storage.resolve_last_directory(&config);
+            let config_volume = crate::scheduler::volume_key(&storage.config_dir);
+            worker.writes.lock().unwrap().saved = Some(config.clone());
+            on_event(ConfigEvent::Loaded {
+                config,
+                last_directory,
+                config_volume,
+            });
+            loop {
+                let mut s = worker.writes.lock().unwrap();
+                while !s.shutdown
+                    && (s.faulted || s.write_paused || s.desired.is_none() || s.desired == s.saved)
+                {
+                    s = worker.wake.wait(s).unwrap();
+                }
+                if s.shutdown {
+                    return;
+                }
+                let version = s.version;
+                let (s, _) = worker
+                    .wake
+                    .wait_timeout_while(s, Duration::from_millis(60), |s| {
+                        !s.shutdown && s.version == version && !s.faulted
+                    })
+                    .unwrap();
+                if s.shutdown {
+                    return;
+                }
+                if s.version != version || s.faulted || s.write_paused {
+                    continue;
+                }
+                let desired = s.desired.clone().unwrap();
+                drop(s);
+                let mut portable = desired.clone();
+                if let Some(dir) = &desired.last_directory {
+                    storage.set_last_directory(&mut portable, dir);
+                }
+                let mut s = worker.writes.lock().unwrap();
+                if s.faulted || s.version != version {
+                    continue;
+                }
+                if s.saved.as_ref() == Some(&portable) {
+                    s.saved = Some(desired);
+                    continue;
+                }
+                drop(s);
+                let result = write(&storage, &portable);
+                let mut s = worker.writes.lock().unwrap();
+                match result {
+                    Ok(()) => s.saved = Some(desired),
+                    Err(error) => {
+                        s.write_paused = true;
+                        drop(s);
+                        on_event(ConfigEvent::SaveFailed(error.raw_os_error()));
+                    }
+                }
+            }
+        });
+        Self(state)
+    }
+    pub fn save(&self, config: &Config) {
+        let mut s = self.0.writes.lock().unwrap();
+        if s.desired.as_ref() == Some(config) {
+            return;
+        }
+        s.desired = Some(config.clone());
+        s.version += 1;
+        if !s.faulted && !s.write_paused && s.desired != s.saved {
+            self.0.wake.notify_one();
+        }
+    }
+    pub fn pause(&self) {
+        self.set_faulted(true);
+    }
+    pub fn set_faulted(&self, paused: bool) {
+        let mut s = self.0.writes.lock().unwrap();
+        if s.faulted != paused {
+            s.faulted = paused;
+            self.0.wake.notify_one();
+        }
+    }
+    pub fn resume(&self, clear_fault: bool) {
+        let mut s = self.0.writes.lock().unwrap();
+        s.write_paused = false;
+        if clear_fault {
+            s.faulted = false;
+        }
+        self.0.wake.notify_one();
+    }
+}
+impl Drop for AsyncConfigStore {
+    fn drop(&mut self) {
+        self.0.writes.lock().unwrap().shutdown = true;
+        self.0.wake.notify_one();
     }
 }
 
@@ -577,5 +764,109 @@ mod tests {
             assert_eq!(storage.resolve_last_directory(&config), None);
             assert_eq!(config.theme, Theme::Dark);
         }
+    }
+}
+
+#[cfg(test)]
+mod resilience_tests {
+    use super::*;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    };
+    const WAIT: Duration = Duration::from_secs(3);
+    fn storage(root: &Path) -> Storage {
+        Storage {
+            config_dir: root.into(),
+            portable_root: None,
+        }
+    }
+    #[test]
+    fn interrupted_write_backup_and_replace_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let db = storage(root.path());
+        let primary = root.path().join("config.json");
+        let backup = root.path().join("config.json.bak");
+        let dark = Config {
+            theme: Theme::Dark,
+            ..Default::default()
+        };
+        let light = Config {
+            theme: Theme::Light,
+            ..Default::default()
+        };
+        fs::write(root.path().join(".config.abcd.tmp"), b"{").unwrap();
+        db.save_config_atomic(&dark).unwrap();
+        db.save_config_atomic(&light).unwrap();
+        assert_eq!(db.load_config(), light);
+        fs::write(&primary, b"{").unwrap();
+        assert_eq!(db.load_config(), dark);
+        db.save_config_atomic(&light).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Config>(&fs::read(&backup).unwrap()).unwrap(),
+            dark
+        );
+        let before = fs::read(&primary).unwrap();
+        let result = db.save_with(&dark, |tmp, _| {
+            assert_eq!(
+                serde_json::from_slice::<Config>(&fs::read(tmp).unwrap()).unwrap(),
+                dark
+            );
+            Err(io::ErrorKind::PermissionDenied.into())
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read(primary).unwrap(), before);
+        assert_eq!(
+            serde_json::from_slice::<Config>(&fs::read(backup).unwrap()).unwrap(),
+            light
+        );
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 3);
+    }
+    #[test]
+    fn failed_store_pauses_and_coalesces_until_explicit_recovery() {
+        let root = tempfile::tempdir().unwrap();
+        let db = storage(root.path());
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let count = attempts.clone();
+        let (tx, events) = mpsc::channel();
+        let (written, saved) = mpsc::channel();
+        let store = AsyncConfigStore::spawn_with(
+            move || db,
+            move |_, cfg| {
+                if count.fetch_add(1, Ordering::Relaxed) == 0 {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                written.send(cfg.clone()).unwrap();
+                Ok(())
+            },
+            move |e| tx.send(e).unwrap(),
+        );
+        assert!(matches!(
+            events.recv_timeout(WAIT),
+            Ok(ConfigEvent::Loaded { .. })
+        ));
+        let mut config = Config {
+            theme: Theme::Dark,
+            ..Default::default()
+        };
+        store.save(&config);
+        assert!(matches!(
+            events.recv_timeout(WAIT),
+            Ok(ConfigEvent::SaveFailed(_))
+        ));
+        for i in 0..100 {
+            config.last_directory = Some(i.to_string());
+            store.save(&config);
+        }
+        assert!(events.recv_timeout(Duration::from_millis(100)).is_err());
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+        store.pause();
+        store.resume(false);
+        assert!(saved.recv_timeout(Duration::from_millis(100)).is_err());
+        store.resume(true);
+        assert_eq!(saved.recv_timeout(WAIT).unwrap(), config);
+        store.save(&config);
+        assert!(saved.recv_timeout(Duration::from_millis(100)).is_err());
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
     }
 }

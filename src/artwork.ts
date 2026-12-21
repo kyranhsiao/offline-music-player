@@ -1,7 +1,3 @@
-import { useEffect, useMemo, useState } from 'react'
-import { invoke } from '@tauri-apps/api/core'
-import { isTauri } from './types'
-
 type Colors = [string, string, string]
 type Artwork = { url: string | null; colors: Colors | null }
 const empty: Artwork = { url: null, colors: null }
@@ -44,30 +40,10 @@ function sample(image: HTMLImageElement): Colors | null {
   return [tint(bands[0]), tint(bands[1]), tint(bands[2])]
 }
 
-async function load(trackId: string): Promise<Artwork> {
-  if (!isTauri) return empty
-  const url = await invoke<string | null>('get_track_artwork', { trackId })
+export async function loadArtwork(url: string | null): Promise<Artwork> {
   if (!url) return empty
   const image = new Image()
   image.src = url
   await image.decode()
   return { url, colors: sample(image) }
-}
-
-export function useArtwork(trackId: string | null, scanId: number): Artwork {
-  const cache = useMemo(() => new Map<string, Promise<Artwork>>(), [scanId])
-  const [current, setCurrent] = useState<{ id: string; scanId: number; art: Artwork }>()
-  useEffect(() => {
-    if (!trackId) return
-    let live = true
-    const request = cache.get(trackId) ?? load(trackId).catch(() => empty)
-    cache.delete(trackId)
-    cache.set(trackId, request)
-    if (cache.size > 24) cache.delete(cache.keys().next().value!)
-    void request.then(art => {
-      if (live) setCurrent({ id: trackId, scanId, art })
-    })
-    return () => { live = false }
-  }, [trackId, scanId, cache])
-  return current?.id === trackId && current.scanId === scanId ? current.art : empty
 }

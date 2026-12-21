@@ -13,6 +13,15 @@ pub struct Queue {
 }
 
 impl Queue {
+    // Translate every occurrence, including history from earlier shuffle rounds.
+    pub fn remap(&mut self, paths: &std::collections::HashMap<&str, &str>) {
+        for id in self.visible.iter_mut().chain(&mut self.shuffled) {
+            if let Some(new) = paths.get(id.as_str()) {
+                *id = (*new).to_owned();
+            }
+        }
+    }
+
     fn order(&self) -> &[String] {
         if self.mode == PlayMode::Shuffle {
             &self.shuffled

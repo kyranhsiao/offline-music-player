@@ -5,17 +5,16 @@ import { listen } from '@tauri-apps/api/event'
 import { Icon } from './Icon'
 import { PlayerBar } from './PlayerBar'
 import { TrackTable } from './TrackTable'
-import { useArtwork } from './artwork'
-import { useLyrics } from './lyrics'
+import { useTrackExtras } from './lyrics'
 import { filterTracks, parseSearchTerms } from './search'
 import {
-  desktopOnly, formatDirectory, formatError, isTauri, themes,
+  desktopOnly, formatDirectory, formatError, isTauri, themes, waiting,
   type ImmersiveStage, type InitialState, type Playback, type PlayerError, type ScanEvent, type Send, type Theme, type Track,
 } from './types'
 import './style.css'
 
 const idle: Playback = {
-  playing: false, track_id: null, playback_id: 0, seq: 0, position_ms: 0, duration_ms: null,
+  phase: 'idle', play_requested: false, can_retry: false, playing: false, track_id: null, playback_id: 0, seq: 0, position_ms: 0, duration_ms: null,
   can_next: false, can_prev: false, mode: 'sequential', volume: 0.8, muted: false,
 }
 
@@ -67,6 +66,28 @@ function useImmersive(hasTrack: boolean, hasLyrics: boolean) {
   return { stage, open, close, reduced }
 }
 
+function ExportDiagnostics() {
+  const [status, setStatus] = useState<'idle' | 'saving' | 'saved' | 'failed'>('idle')
+  useEffect(() => {
+    if (status !== 'saved' && status !== 'failed') return
+    const timer = window.setTimeout(() => setStatus('idle'), 2500)
+    return () => window.clearTimeout(timer)
+  }, [status])
+  async function save() {
+    setStatus('saving')
+    try {
+      const path = await invoke<string | null>('export_diagnostics')
+      setStatus(path ? 'saved' : 'idle')
+    } catch {
+      setStatus('failed')
+    }
+  }
+  return <button className="action export" disabled={status === 'saving'} onClick={save} aria-live="polite">
+    <Icon name="download" size={14}/>
+    {{ idle: '导出诊断', saving: '导出中…', saved: '已导出', failed: '导出失败' }[status]}
+  </button>
+}
+
 function App() {
   const [theme, setTheme] = useState<Theme>(() => {
     try {
@@ -100,16 +121,33 @@ function App() {
   }, [])
   const [state, setState] = useState(idle)
   const [progress, setProgress] = useState<number | null>(null)
-  const [error, setError] = useState('')
+  const [error, setError] = useState<string | PlayerError>('')
+  const latest = useRef(idle)
   const [picking, setPicking] = useState(false)
   const [scanId, setScanId] = useState(0)
-  const { url, colors } = useArtwork(state.track_id, scanId)
-  const lyrics = useLyrics(state.track_id, scanId)
+  const [recoveryEpoch, setRecoveryEpoch] = useState(0)
+  const recovering = useRef(false)
+  const { url, colors, lyrics } = useTrackExtras(state.track_id, scanId, recoveryEpoch)
+  const configArrived = useRef(false)
+  const choosing = useRef(false)
   const generation = useRef(0)
   const indices = useRef(new Map<string, number>())
   // A seek reply and its state event can arrive in either order.
   const onPlayback = useCallback((snapshot: Playback) => {
-    setState(prev => snapshot.seq > prev.seq ? snapshot : prev)
+    if (snapshot.seq <= latest.current.seq) return
+    const previous = latest.current
+    if (snapshot.can_retry || snapshot.phase.endsWith('_unavailable')) recovering.current = true
+    else if (recovering.current && (snapshot.phase === 'playing' || snapshot.phase === 'paused')) {
+      recovering.current = false
+      setRecoveryEpoch(epoch => epoch + 1)
+    }
+    latest.current = snapshot
+    setState(snapshot)
+    setError(current => {
+      if (typeof current === 'string' || current.kind === 'content' || !current.track_id) return current
+      if (current.track_id !== snapshot.track_id || (snapshot.phase === 'playing' && previous.phase !== 'playing')) return ''
+      return current
+    })
   }, [])
   const send: Send = useCallback((command, args) => {
     if (!isTauri) return setError(desktopOnly)
@@ -139,7 +177,13 @@ function App() {
     const onEvent = new Channel<ScanEvent>()
     onEvent.onmessage = event => {
       if (request !== generation.current) return
-      if (event.type === 'started') {
+      if (event.type === 'cancelled' || event.type === 'failed') {
+        setProgress(null)
+        if (event.type === 'failed') setError(current => typeof current !== 'string' && current.retryable ? current : {
+          kind: 'storage_unavailable', message: event.message, playback_id: latest.current.playback_id,
+          track_id: null, retryable: false, os_code: null,
+        })
+      } else if (event.type === 'started') {
         current = event.scan_id
         setScanId(current)
         replace(event.directory, event.tracks)
@@ -172,6 +216,7 @@ function App() {
 
   const pick = useCallback(async () => {
     if (!isTauri) return setError(desktopOnly)
+    choosing.current = true
     setPicking(true)
     try {
       const path = await invoke<string | null>('pick_directory')
@@ -179,6 +224,7 @@ function App() {
     } catch (e) {
       setError(formatError(e, '无法打开目录，请重新选择。'))
     } finally {
+      choosing.current = false
       setPicking(false)
     }
   }, [scan])
@@ -195,24 +241,36 @@ function App() {
         return updated
       })
     }
+    let live = true
     const subscriptions = Promise.all([
+      listen<Pick<InitialState, 'theme' | 'last_directory'>>('app:config', ({ payload }) => {
+        if (!live) return
+        configArrived.current = true
+        if (!themeChanged.current && themes.includes(payload.theme)) setTheme(payload.theme)
+        if (payload.last_directory && !choosing.current && !generation.current && !prevDirectory.current) {
+          void scan(payload.last_directory)
+        }
+      }),
       listen<Playback>('playback:state', ({ payload }) => {
         onPlayback(payload)
-        if (payload.playing && payload.track_id) mark(payload.track_id, false)
+        if (payload.phase === 'playing' && payload.track_id) mark(payload.track_id, false)
       }),
       listen<PlayerError>('playback:error', ({ payload }) => {
-        setError(formatError(payload.message, '播放失败，请检查音频文件后重试。'))
-        if (payload.track_id) mark(payload.track_id, true)
+        if (payload.playback_id < latest.current.playback_id) return
+        setError(payload)
+        if (payload.kind === 'content' && payload.track_id) mark(payload.track_id, true)
       }),
     ])
-    let live = true
     async function restore() {
       await subscriptions
       const initial = await invoke<InitialState>('get_initial_state')
       if (!live) return
-      if (!themeChanged.current && themes.includes(initial.theme)) setTheme(initial.theme)
-      setState(prev => initial.playback.seq >= prev.seq ? initial.playback : prev)
-      if (generation.current) return
+      if (!configArrived.current && !themeChanged.current && themes.includes(initial.theme)) setTheme(initial.theme)
+      if (initial.playback.seq >= latest.current.seq) {
+        latest.current = initial.playback
+        setState(initial.playback)
+      }
+      if (generation.current || choosing.current) return
       replace(initial.directory, initial.tracks)
       const path = initial.directory ?? initial.last_directory
       if (path && (!initial.tracks.length || initial.tracks.some(t => !t.meta_loaded))) void scan(path)
@@ -256,6 +314,13 @@ function App() {
 
   const displayDirectory = directory ? formatDirectory(directory) : null
   const scanning = progress !== null
+  const fault = typeof error === 'string' ? null : error
+  const storage = fault?.kind === 'storage_unavailable'
+  const file = fault?.kind === 'file_missing' || fault?.kind === 'permission_denied'
+  const recover = (command: 'retry_playback' | 'cancel_playback') => {
+    void invoke<Playback>(command, { playbackId: state.playback_id })
+      .then(onPlayback).catch(e => setError(formatError(e)))
+  }
   const ambient = colors ? {
     '--ambient-1': colors[0], '--ambient-2': colors[1], '--ambient-3': colors[2],
   } as CSSProperties : undefined
@@ -289,13 +354,21 @@ function App() {
         {searchTerms.length ? filteredTracks.length ? `找到 ${filteredTracks.length} 首匹配歌曲` : '未找到匹配的歌曲' : ''}
       </span>
       <TrackTable ref={tableRef} tracks={filteredTracks} totalCount={tracks.length} query={query} searchTerms={searchTerms}
-        onClearSearch={clearAndFocus} active={state.track_id} playing={state.playing} directory={directory}
+        onClearSearch={clearAndFocus} active={state.track_id} phase={state.phase} directory={directory}
         scanning={scanning} send={send} pick={pick} picking={picking}/>
       <PlayerBar state={state} onPlayback={onPlayback} track={track} artwork={url} lyrics={lyrics}
         stage={stage} reduced={reduced} onOpenImmersive={open} onCloseImmersive={close}
         disabled={!tracks.length} report={setError} send={send}/>
     </div>
-    {error && <aside role="alert" className="glass-surface" data-immersive={immersive}><Icon name="alert"/><span>{error}</span>
+    {error && <aside role="alert" className="glass-surface" data-immersive={immersive}><Icon name="alert"/>
+      <span>{typeof error === 'string' ? error : error.message}</span>
+      {fault?.retryable && state.can_retry && <button className="action retry" onClick={() => recover('retry_playback')}>
+        <Icon name="retry" size={14}/>{fault.kind === 'output_unavailable' ? '重试输出' : '重试'}
+      </button>}
+      {file && directory && <button className="action" onClick={() => scan(directory)}>刷新</button>}
+      {(storage || file) && <button className="action" disabled={picking} onClick={pick}>重新选择目录</button>}
+      {storage && waiting(state.phase) && <button className="action" onClick={() => recover('cancel_playback')}>取消</button>}
+      {isTauri && fault?.kind !== 'content' && <ExportDiagnostics/>}
       <button title="关闭" aria-label="关闭" onClick={() => setError('')}><Icon name="close" size={16}/></button></aside>}
   </>
 }

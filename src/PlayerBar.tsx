@@ -4,9 +4,9 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { ImmersiveView } from './ImmersiveView'
 import { Icon } from './Icon'
-import defaultCover from './assets/default-cover.jpg'
+import defaultCover from './assets/default-cover.svg'
 import {
-  desktopOnly, formatError, formatTime, isTauri, modes,
+  desktopOnly, formatError, formatTime, isTauri, modes, waiting,
   type ImmersiveStage, type Playback, type Position, type Send, type Track, type TrackLyrics,
 } from './types'
 
@@ -93,15 +93,30 @@ export function PlayerBar({
     setPreview(null)
   }
 
+  const isWaiting = waiting(state.phase)
+  const [delayed, setDelayed] = useState(false)
+  useEffect(() => {
+    if (!isWaiting) return setDelayed(false)
+    const timer = window.setTimeout(() => setDelayed(true), 300)
+    return () => window.clearTimeout(timer)
+  }, [isWaiting])
+  const cancel = () => {
+    void invoke<Playback>('cancel_playback', { playbackId: state.playback_id })
+      .then(onPlayback).catch(e => report(formatError(e)))
+  }
+  const hint = delayed && isWaiting && <span role="status" className="scanning buffering">
+    正在缓冲…<button onClick={cancel}>取消</button>
+  </span>
+  const pause = state.play_requested && (state.phase === 'playing' || isWaiting)
   const mode = state.mode
   const changeMode = () => send('set_play_mode', { mode: modes[(modes.indexOf(mode) + 1) % modes.length] })
   const level = volume ?? state.volume
   const details = track && ([track.artist, track.album].filter(Boolean).join(' · ') || track.file_name)
   const controls = <>
     <button className="glass-control" title="上一首" aria-label="上一首" disabled={!state.can_prev} onClick={() => send('prev_track')}><Icon name="prev"/></button>
-    <button title={state.playing ? '暂停' : '播放'} aria-label={state.playing ? '暂停' : '播放'}
+    <button title={pause ? '暂停' : '播放'} aria-label={pause ? '暂停' : '播放'}
       className="play" disabled={disabled} onClick={() => send('toggle_play')}>
-      <Icon name={state.playing ? 'pause' : 'play'} size={20}/>
+      <Icon name={pause ? 'pause' : 'play'} size={20}/>
     </button>
     <button className="glass-control" title="下一首" aria-label="下一首" disabled={!state.can_next} onClick={() => send('next_track')}><Icon name="next"/></button>
   </>
@@ -157,6 +172,7 @@ export function PlayerBar({
         <div>
           <strong title={track?.title}>{track?.title ?? '未在播放'}</strong>
           {track && <small title={details}>{details}</small>}
+          {hint}
         </div>
       </section>
       <section className="transport">
@@ -183,7 +199,7 @@ export function PlayerBar({
       </section>
     </footer>
     {createPortal(<ImmersiveDialog stage={stage} reduced={reduced} onClose={onCloseImmersive} trigger={trigger}
-      track={track} details={details} artwork={artwork} playing={state.playing}
+      track={track} details={details} artwork={artwork} playing={state.phase === 'playing'} hint={hint}
       lyrics={lyrics} elapsed={elapsed} duration={duration} previewing={preview !== null} onSeek={seek}
       timeline={timeline} controls={controls}/>, document.body)}
   </>

@@ -2,7 +2,7 @@ import { memo, useCallback, useImperativeHandle, useLayoutEffect, useRef, useSta
 import { flushSync } from 'react-dom'
 import { Icon } from './Icon'
 import { splitMatches } from './search'
-import { formatTime, type Track, type Send } from './types'
+import { formatTime, type PlaybackPhase, type Track, type Send } from './types'
 
 const rowHeight = 46
 
@@ -14,7 +14,7 @@ type Props = {
   searchTerms: string[]
   onClearSearch: () => void
   active: string | null
-  playing: boolean
+  phase: PlaybackPhase
   send: Send
   directory: string | null
   scanning: boolean
@@ -50,7 +50,7 @@ const Row = memo(function Row({ track, number, active, playing, send, searchTerm
 })
 
 export const TrackTable = memo(function TrackTable({
-  ref, tracks, totalCount, query, searchTerms, onClearSearch, active, playing, send, directory, scanning, pick, picking,
+  ref, tracks, totalCount, query, searchTerms, onClearSearch, active, phase, send, directory, scanning, pick, picking,
 }: Props) {
   const table = useRef<HTMLDivElement>(null)
   const rows = useRef<HTMLDivElement>(null)
@@ -144,7 +144,7 @@ export const TrackTable = memo(function TrackTable({
         <div role="rowgroup" ref={rows} style={{ height: tracks.length * rowHeight, paddingTop: first * rowHeight }}>
           {tracks.slice(first, end).map((track, i) =>
             <Row key={track.id} track={track} number={first + i + 1} send={send} searchTerms={searchTerms}
-              active={active === track.id} playing={active === track.id && playing}/>)}
+              active={active === track.id} playing={active === track.id && phase === 'playing'}/>)}
         </div>
       </div>
     </div>
